@@ -1,0 +1,98 @@
+"""Application configuration loaded from environment variables / `.env`."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+from pathlib import Path
+from typing import Literal
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+def _default_data_dir() -> Path:
+    return Path.home() / ".local" / "share" / "maimai-recommender-mcp"
+
+
+class Settings(BaseSettings):
+    """Runtime settings for `maimai-recommender-mcp`."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        case_sensitive=False,
+        extra="ignore",
+    )
+
+    default_provider: Literal["diving_fish", "lxns"] = "diving_fish"
+
+    diving_fish_username: str | None = None
+    diving_fish_import_token: str | None = None
+
+    lxns_friend_code: str | None = None
+    lxns_api_token: str | None = None
+
+    mcp_transport: Literal["stdio", "streamable-http"] = "stdio"
+    mcp_host: str = "127.0.0.1"
+    mcp_port: int = Field(default=8765, ge=1, le=65535)
+
+    data_dir: Path = Field(default_factory=_default_data_dir)
+
+    @field_validator(
+        "diving_fish_username",
+        "diving_fish_import_token",
+        "lxns_friend_code",
+        "lxns_api_token",
+        mode="before",
+    )
+    @classmethod
+    def _empty_str_to_none(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value.strip() if isinstance(value, str) else value
+
+    @field_validator("data_dir", mode="before")
+    @classmethod
+    def _parse_data_dir(cls, value: object) -> Path:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return _default_data_dir()
+        return Path(str(value).strip()).expanduser()
+
+    @property
+    def db_path(self) -> Path:
+        return self.data_dir / "maimai_recommender.db"
+
+    @property
+    def peer_snapshots_dir(self) -> Path:
+        return self.data_dir / "peer_snapshots"
+
+    @property
+    def default_account_key(self) -> str:
+        if self.default_provider == "diving_fish" and self.diving_fish_username:
+            return f"diving_fish:{self.diving_fish_username}"
+        if self.default_provider == "lxns" and self.lxns_friend_code:
+            return f"lxns:{self.lxns_friend_code}"
+        if self.diving_fish_username:
+            return f"diving_fish:{self.diving_fish_username}"
+        if self.lxns_friend_code:
+            return f"lxns:{self.lxns_friend_code}"
+        return "default"
+
+    def ensure_dirs(self) -> None:
+        """Create local persistence and L3 snapshot directories if missing."""
+        self.data_dir.mkdir(parents=True, exist_ok=True)
+        self.peer_snapshots_dir.mkdir(parents=True, exist_ok=True)
+
+
+def load_settings() -> Settings:
+    """Instantiate fresh settings from the current environment."""
+    return Settings()
+
+
+@lru_cache(maxsize=1)
+def get_settings() -> Settings:
+    """Return a cached Settings singleton for server runtime use."""
+    return Settings()
+
+
+__all__ = ["Settings", "get_settings", "load_settings"]
