@@ -1,0 +1,823 @@
+"""Application service coordinating store, adapters, merger, engines, and radar rendering."""
+
+from __future__ import annotations
+
+import json
+import uuid
+from collections.abc import Sequence
+from datetime import datetime, timezone
+from typing import Any, Literal
+
+import httpx
+
+from maimai_recommender_mcp.adapters.arcade_qr import ArcadeQrAdapter
+from maimai_recommender_mcp.adapters.base import AdapterRegistry
+from maimai_recommender_mcp.adapters.diving_fish import DivingFishAdapter
+from maimai_recommender_mcp.adapters.dxrating import DXRatingAdapter
+from maimai_recommender_mcp.adapters.lxns import LxnsAdapter
+from maimai_recommender_mcp.config import Settings, get_settings
+from maimai_recommender_mcp.data.merger import CatalogMerger, CatalogSyncResult, build_source_id_index
+from maimai_recommender_mcp.data.store import SQLiteStore
+from maimai_recommender_mcp.engine.peer_b50 import PeerB50Engine
+from maimai_recommender_mcp.engine.talent_tree import TalentTreeEngine
+from maimai_recommender_mcp.engine.tier_recommender import (
+    TierRecommenderEngine,
+    format_tier_report_markdown,
+)
+from maimai_recommender_mcp.schema import (
+    AggressionLevel,
+    CanonicalChart,
+    ChartFitReport,
+    DIFFICULTY_NAMES,
+    PeerB50Report,
+    PeerGroupMember,
+    PlayerSnapshot,
+    Playlist,
+    PoolType,
+    TalentTreeReport,
+    TierRecommendationReport,
+    UserPrefs,
+)
+from maimai_recommender_mcp.viz.radar import render_talent_radar
+
+_DIFFICULTY_ALIASES: dict[str, int] = {
+    "0": 0,
+    "bas": 0,
+    "basic": 0,
+    "绿": 0,
+    "1": 1,
+    "adv": 1,
+    "advanced": 1,
+    "黄": 1,
+    "2": 2,
+    "exp": 2,
+    "expert": 2,
+    "红": 2,
+    "3": 3,
+    "mas": 3,
+    "master": 3,
+    "紫": 3,
+    "4": 4,
+    "rem": 4,
+    "re:m": 4,
+    "remas": 4,
+    "remaster": 4,
+    "re:master": 4,
+    "白": 4,
+}
+
+_SHORT_DIFF: dict[int, str] = {
+    0: "BAS",
+    1: "ADV",
+    2: "EXP",
+    3: "MAS",
+    4: "Re:M",
+}
+
+VALID_PREF_ACTIONS: tuple[str, ...] = (
+    "add_peer",
+    "remove_peer",
+    "refresh_peers",
+    "block_chart",
+    "unblock_chart",
+    "block_tag",
+    "unblock_tag",
+    "save_playlist",
+    "update_playlist_status",
+    "delete_playlist",
+    "list",
+)
+
+
+def parse_difficulty(difficulty: str | int | None) -> int | None:
+    """Parse user-supplied difficulty label/index into canonical `0..4` or `None`."""
+    if difficulty is None:
+        return None
+    if isinstance(difficulty, bool):
+        raise ValueError(f"Invalid difficulty value: {difficulty!r}")
+    if isinstance(difficulty, int):
+        if 0 <= difficulty <= 4:
+            return difficulty
+        raise ValueError(f"Difficulty index must be between 0 and 4, got {difficulty}")
+    cleaned = difficulty.strip().lower()
+    if not cleaned:
+        return None
+    if cleaned in _DIFFICULTY_ALIASES:
+        return _DIFFICULTY_ALIASES[cleaned]
+    raise ValueError(
+        f"Unrecognized difficulty {difficulty!r}. Use 0-4 or basic/advanced/expert/master/remaster."
+    )
+
+
+def _format_talent_tree_markdown(report: TalentTreeReport) -> str:
+    lines: list[str] = [
+        f"### 个人天赋树 · `{report.account_key}`",
+        (
+            f"**Rating：{report.total_rating}**"
+            f"（B35 `{report.b35_rating}` / 地板 `{report.b35_floor}` / 中位 `{report.b35_median:.1f}`"
+            f" ｜ B15 `{report.b15_rating}` / 地板 `{report.b15_floor}` / 中位 `{report.b15_median:.1f}`）"
+        ),
+        (
+            f"样本数：`{report.sample_scores_count}` ｜ 前 15 均定数：`{report.top15_avg_ds:.2f}`"
+            + (f" ｜ 平均拟合定数：`{report.avg_fit_diff:.2f}`" if report.avg_fit_diff is not None else "")
+        ),
+    ]
+    if report.dimensions:
+        lines.append("\n| 维度 | 评分 | 体感偏移 (`personal_diff`) | 样本 | 置信度 |")
+        lines.append("| :--- | :---: | :---: | :---: | :---: |")
+        for dim in report.dimensions:
+            # Sign convention: personal_diff = fit_diff - bias
+            offset = -dim.bias
+            offset_str = f"{offset:+.2f}" if abs(offset) >= 0.005 else "0.00"
+            lines.append(
+                f"| {dim.label} | `{dim.score:.0f}` | `{offset_str}` | {dim.sample_count} | {dim.confidence:.0%} |"
+            )
+
+    if report.strengths:
+        lines.append(f"\n- **强项**：{'、'.join(report.strengths)}")
+    if report.weaknesses:
+        lines.append(f"- **短板**：{'、'.join(report.weaknesses)}")
+    if report.tag_biases:
+        sorted_tags = sorted(report.tag_biases.items(), key=lambda kv: abs(kv[1]), reverse=True)[:8]
+        tag_parts = [f"`{tag}` `{-bias:+.2f}`" for tag, bias in sorted_tags]
+        lines.append(f"- **高阶社区 Tag 偏移**：{' ｜ '.join(tag_parts)}")
+    for note in report.notes:
+        lines.append(f"> {note}")
+    return "\n".join(lines)
+
+
+def _format_peer_b50_markdown(report: PeerB50Report) -> str:
+    status_label = {
+        "in_b50": "已入B50",
+        "played_patchable": "可补分",
+        "played_low": "已打",
+        "unplayed": "未游玩",
+    }
+    layers = ", ".join(report.source_layers_used) or "none"
+    lines: list[str] = [
+        f"### 同分段高频 B50 参考 · `{report.target_bucket}`",
+        (
+            f"账号：`{report.account_key}` ｜ 数据层：`{layers}`"
+            + (f" ｜ L2 标杆 `{report.peer_group_count}` 人" if report.peer_group_count else "")
+            + (f" ｜ L3 样本 `{report.snapshot_sample_size}`" if report.snapshot_sample_size else "")
+        ),
+    ]
+    for note in report.notes:
+        lines.append(f"> {note}")
+
+    for title, entries in (("B35 高频参考", report.b35_entries), ("B15 高频参考", report.b15_entries)):
+        if not entries:
+            continue
+        lines.append(f"\n#### {title}（Top {len(entries)}）")
+        for idx, e in enumerate(entries, start=1):
+            short_diff = _SHORT_DIFF.get(e.level_index, str(e.level_index))
+            fit_str = f"{e.fit_diff:.2f}" if e.fit_diff is not None else "-"
+            st = status_label.get(e.user_status, e.user_status)
+            acc_str = f" `{e.user_achievement:.2f}%`" if e.user_achievement is not None else ""
+            gain_str = ""
+            if e.target_gains:
+                gain_str = " ｜ " + " / ".join(f"{g.label} `+{g.gain}`" for g in e.target_gains)
+            lines.append(
+                f"{idx}. **{e.title} [{short_diff} {e.chart_type.upper()}]** "
+                f"`ds {e.ds:.1f} / 拟合 {fit_str}` ｜ 频度 `{e.freq * 100:.0f}%` ({e.source_layer}) "
+                f"｜ [{st}]{acc_str}{gain_str}"
+            )
+    return "\n".join(lines)
+
+
+def _format_chart_fit_markdown(report: ChartFitReport, alternatives: Sequence[CanonicalChart] = ()) -> str:
+    chart = report.chart
+    diff_name = DIFFICULTY_NAMES.get(chart.level_index, str(chart.level_index))
+    fit_str = f"{report.fit_diff:.2f}" if report.fit_diff is not None else "-"
+    lines: list[str] = [
+        f"### 单曲深度体检 · {chart.title} [{diff_name} {chart.chart_type.upper()} / {report.pool.upper()}]",
+        f"**结论**：{report.verdict}",
+        (
+            f"- **三维难度**：官方 `ds {report.ds:.1f}` ｜ 拟合 `{fit_str}` ｜ "
+            f"个人体感 **`{report.personal_diff:.2f}`**"
+        ),
+        (
+            f"- **上分红利**：全网虚高 `{report.inflate_bonus:+.2f}` ｜ "
+            f"个人偏移 `{report.personal_bias:+.2f}` ｜ "
+            f"个人总红利 **`{report.personal_dividend:+.2f}`**"
+        ),
+        (
+            f"- **当前状态**："
+            + (
+                f"`{report.current_achievement:.4f}%`（官方 Rating `{report.current_rating}`"
+                f"{'，已在 B50' if report.in_b50 else ''}）"
+                if report.current_achievement is not None
+                else "未游玩"
+            )
+            + f" ｜ 对应池地板 `{report.floor_rating}`"
+        ),
+    ]
+    if chart.tags:
+        lines.append(f"- **谱面标签**：{'、'.join(chart.tags)}")
+    if report.dimension_impacts:
+        parts = [f"`{k}` `{v:+.2f}`" for k, v in report.dimension_impacts.items()]
+        lines.append(f"- **6 维属性影响**：{' ｜ '.join(parts)}")
+    if report.tag_impacts:
+        parts = [f"`{k}` `{v:+.2f}`" for k, v in report.tag_impacts.items()]
+        lines.append(f"- **Tag 影响**：{' ｜ '.join(parts)}")
+    if report.target_gains:
+        gain_parts = [
+            f"**{g.label} ({g.achievement:.1f}%)**：`{g.rating}`（净涨 **`+{g.gain}`**"
+            + (f"，差 `{g.acc_delta:.2f}%`" if g.acc_delta is not None else "")
+            + "）"
+            for g in report.target_gains
+        ]
+        lines.append("- **官方 Rating 涨分测算**：" + " ｜ ".join(gain_parts))
+    for reason in report.reasons:
+        lines.append(f"  - {reason}")
+    if alternatives:
+        alt_labels = [
+            f"`{c.chart_uid}` ({c.title} [{_SHORT_DIFF.get(c.level_index, c.level_index)} {c.chart_type.upper()}])"
+            for c in alternatives[:5]
+        ]
+        lines.append(f"\n> 其他匹配谱面：{'、'.join(alt_labels)}")
+    return "\n".join(lines)
+
+
+def _dump_json(payload: dict[str, Any]) -> str:
+    return json.dumps(payload, ensure_ascii=False, default=str)
+
+
+def _combine_md_and_json(markdown: str, payload: dict[str, Any]) -> str:
+    return f"{markdown}\n\n```json\n{_dump_json(payload)}\n```"
+
+
+class RecommenderService:
+    """High-level application service backing all 6 MCP tools."""
+
+    def __init__(
+        self,
+        settings: Settings | None = None,
+        *,
+        store: SQLiteStore | None = None,
+        diving_fish: DivingFishAdapter | None = None,
+        dxrating: DXRatingAdapter | None = None,
+        lxns: LxnsAdapter | None = None,
+        arcade_qr: ArcadeQrAdapter | None = None,
+        http_client: httpx.AsyncClient | None = None,
+    ) -> None:
+        self.settings = settings or get_settings()
+        self.settings.ensure_dirs()
+        self._owns_store = store is None
+        self.store = store or SQLiteStore(self.settings.db_path)
+
+        self.diving_fish = diving_fish or DivingFishAdapter(
+            username=self.settings.diving_fish_username,
+            import_token=self.settings.diving_fish_import_token,
+            client=http_client,
+        )
+        self.dxrating = dxrating or DXRatingAdapter(client=http_client)
+        self.lxns = lxns or LxnsAdapter(
+            friend_code=self.settings.lxns_friend_code,
+            api_token=self.settings.lxns_api_token,
+            client=http_client,
+        )
+        self.arcade_qr = arcade_qr or ArcadeQrAdapter(
+            store=self.store,
+            credentials_path=self.settings.data_dir / "arcade_credentials.json",
+        )
+
+        self.registry = AdapterRegistry()
+        self.registry.register_catalog(self.diving_fish)
+        self.registry.register_stats(self.diving_fish)
+        self.registry.register_score(self.diving_fish)
+        self.registry.register_tag(self.dxrating)
+        self.registry.register_catalog(self.lxns)
+        self.registry.register_score(self.lxns)
+        self.registry.register_score(self.arcade_qr)
+
+        self.merger = CatalogMerger(self.store, self.diving_fish, self.dxrating)
+        self.talent_engine = TalentTreeEngine()
+        self.peer_engine = PeerB50Engine(
+            store=self.store,
+            peer_snapshots_dir=self.settings.peer_snapshots_dir,
+        )
+        self.tier_engine = TierRecommenderEngine(talent_engine=self.talent_engine)
+
+    def close(self) -> None:
+        """Close owned SQLite resources."""
+        if self._owns_store:
+            self.store.close()
+
+    def _resolve_account_key(
+        self,
+        account: str | None = None,
+        *,
+        provider: str | None = None,
+    ) -> str:
+        if account and account.strip():
+            raw = account.strip()
+            if ":" in raw:
+                return raw
+            if provider:
+                return f"{provider}:{raw}"
+            stored = set(self.store.list_accounts())
+            preferred = f"{self.settings.default_provider}:{raw}"
+            if preferred in stored:
+                return preferred
+            for prov in ("diving_fish", "lxns", "arcade_qr"):
+                candidate = f"{prov}:{raw}"
+                if candidate in stored:
+                    return candidate
+            return preferred
+
+        stored_list = self.store.list_accounts()
+        default_key = self.settings.default_account_key
+        if default_key in stored_list:
+            return default_key
+        if default_key == "default" and stored_list:
+            return stored_list[0]
+        return default_key
+
+    def _require_snapshot_and_charts(
+        self,
+        account: str | None = None,
+    ) -> tuple[str, PlayerSnapshot, list[CanonicalChart]]:
+        account_key = self._resolve_account_key(account)
+        charts = self.store.get_charts()
+        if not charts:
+            raise ValueError(
+                "本地曲库为空，请先调用 `sync_player_data` 拉取曲库、拟合定数与成绩数据。"
+            )
+        snapshot = self.store.load_player_snapshot(account_key)
+        if snapshot is None:
+            available = self.store.list_accounts()
+            hint = f" 已缓存账号：{', '.join(available)}。" if available else ""
+            raise ValueError(
+                f"未找到账号 `{account_key}` 的本地成绩快照。请先调用 `sync_player_data` 同步成绩。{hint}"
+            )
+        return account_key, snapshot, charts
+
+    # ------------------------------------------------------------------
+    # Tool 1: Personal Talent Tree (+ Radar PNG/SVG)
+    # ------------------------------------------------------------------
+
+    def get_player_talent_tree(
+        self,
+        *,
+        account: str | None = None,
+        render_chart: bool = True,
+    ) -> tuple[str, TalentTreeReport, tuple[bytes, str] | None]:
+        """Compute 6-axis talent tree report and optionally render radar PNG/SVG."""
+        _account_key, snapshot, charts = self._require_snapshot_and_charts(account)
+        profile = self.talent_engine.build_profile(snapshot, charts)
+        report = profile.report
+
+        image_payload: tuple[bytes, str] | None = None
+        if render_chart:
+            image_payload = render_talent_radar(report)
+
+        payload_dict = report.model_dump(mode="json", exclude={"radar_svg"})
+        if image_payload is not None:
+            payload_dict["chart_mime_type"] = image_payload[1]
+        md = _format_talent_tree_markdown(report)
+        return _combine_md_and_json(md, payload_dict), report, image_payload
+
+    # ------------------------------------------------------------------
+    # Tool 2: Peer B50 Reference
+    # ------------------------------------------------------------------
+
+    def get_peer_b50_reference(
+        self,
+        *,
+        target_rating_bucket: str | None = None,
+        pool: Literal["all", "b15", "b35"] = "all",
+        top_n: int = 20,
+        account: str | None = None,
+    ) -> tuple[str, PeerB50Report]:
+        """Generate independent high-frequency peer B35/B15 reference list."""
+        _account_key, snapshot, charts = self._require_snapshot_and_charts(account)
+        report = self.peer_engine.get_peer_b50_reference(
+            snapshot,
+            charts,
+            target_rating_bucket=target_rating_bucket,
+            pool=pool,
+            top_n=max(1, int(top_n)),
+        )
+        md = _format_peer_b50_markdown(report)
+        return _combine_md_and_json(md, report.model_dump(mode="json")), report
+
+    # ------------------------------------------------------------------
+    # Tool 3: Per-0.1-ds Tiered Recommender
+    # ------------------------------------------------------------------
+
+    def recommend_by_ds_tiers(
+        self,
+        *,
+        strategy: Literal["auto", "custom"] = "auto",
+        target_rating: int | None = None,
+        aggression: AggressionLevel = "balanced",
+        ds_min: float | None = None,
+        ds_max: float | None = None,
+        pool: PoolType = "auto",
+        focus: Literal["all", "patch", "anti_weakness", "stretch"] = "all",
+        per_tier_limit: int = 5,
+        recall_size: int = 15,
+        min_gain: int = 1,
+        include_tags: Sequence[str] | None = None,
+        exclude_tags: Sequence[str] | None = None,
+        account: str | None = None,
+    ) -> tuple[str, TierRecommendationReport]:
+        """Run independent per-0.1-`ds`-tier two-stage recall & rerank recommender."""
+        account_key, snapshot, charts = self._require_snapshot_and_charts(account)
+        profile = self.talent_engine.build_profile(snapshot, charts)
+        prefs = self.store.get_user_prefs(account_key)
+        peer_freq_map = self.peer_engine.get_peer_freq_map(snapshot.total_rating, charts)
+
+        report = self.tier_engine.recommend(
+            snapshot,
+            charts,
+            profile=profile,
+            prefs=prefs,
+            peer_freq_map=peer_freq_map or None,
+            strategy=strategy,
+            target_rating=target_rating,
+            aggression=aggression,
+            ds_min=ds_min,
+            ds_max=ds_max,
+            pool=pool,
+            focus=focus,
+            recall_size=max(1, int(recall_size)),
+            per_tier_limit=max(1, int(per_tier_limit)),
+            min_gain=max(0, int(min_gain)),
+            include_tags=include_tags,
+            exclude_tags=exclude_tags,
+        )
+        md = format_tier_report_markdown(report)
+        return _combine_md_and_json(md, report.model_dump(mode="json")), report
+
+    # ------------------------------------------------------------------
+    # Tool 4: Single-Chart Deep Fit Explanation
+    # ------------------------------------------------------------------
+
+    def explain_chart_fit(
+        self,
+        song_query: str,
+        *,
+        difficulty: str | int | None = None,
+        account: str | None = None,
+    ) -> tuple[str, ChartFitReport]:
+        """Produce deep single-chart fit diagnostics (`ds`, `fit_diff`, `personal_diff`, gains)."""
+        _account_key, snapshot, charts = self._require_snapshot_and_charts(account)
+        level_index = parse_difficulty(difficulty)
+        matches = self.store.search_charts(song_query, level_index=level_index, limit=10)
+        if not matches and level_index is not None:
+            # Check whether the song exists on other difficulties to give a helpful hint.
+            other_matches = self.store.search_charts(song_query, level_index=None, limit=5)
+            if other_matches:
+                avail = ", ".join(
+                    f"{DIFFICULTY_NAMES.get(c.level_index, c.level_index)} ({c.chart_type.upper()})"
+                    for c in other_matches
+                )
+                raise ValueError(
+                    f"找到曲目 `{other_matches[0].title}`，但没有指定难度 `{difficulty}`。可选难度：{avail}"
+                )
+        if not matches:
+            raise ValueError(f"未在本地曲库中找到匹配 `{song_query}` 的谱面。")
+
+        # Prefer Master (3) / highest standard difficulty when query is ambiguous without difficulty.
+        selected = matches[0]
+        alternatives = matches[1:]
+        profile = self.talent_engine.build_profile(snapshot, charts)
+        report = self.talent_engine.explain_chart_fit(selected, snapshot, profile)
+        md = _format_chart_fit_markdown(report, alternatives=alternatives)
+        return _combine_md_and_json(md, report.model_dump(mode="json")), report
+
+    # ------------------------------------------------------------------
+    # Tool 5: Sync Player Data (+ Catalog Cache Refresh)
+    # ------------------------------------------------------------------
+
+    async def sync_player_data(
+        self,
+        *,
+        provider: Literal["diving_fish", "lxns", "arcade_qr"] | None = None,
+        account: str | None = None,
+        qr_payload: str | None = None,
+        force_refresh_catalog: bool = False,
+    ) -> tuple[str, dict[str, Any]]:
+        """Refresh catalog cache if needed, fetch latest player snapshot, and persist offline."""
+        catalog_result: CatalogSyncResult = await self.merger.sync(force_refresh=force_refresh_catalog)
+        charts = self.store.get_charts()
+        source_index = build_source_id_index(charts)
+
+        resolved_provider: str
+        if provider is not None:
+            resolved_provider = provider
+        elif qr_payload is not None and qr_payload.strip():
+            resolved_provider = "arcade_qr"
+        else:
+            resolved_provider = self.settings.default_provider
+
+        adapter = self.registry.get_score(resolved_provider)
+        fetch_kwargs: dict[str, Any] = {"charts_by_source_id": source_index}
+
+        if resolved_provider == "diving_fish":
+            default_df_user = (self.settings.diving_fish_username or "").strip()
+            req_user = (account or "").strip()
+            if req_user and default_df_user and req_user != default_df_user:
+                # Never send the default owner's private Import-Token when querying another user.
+                fetch_kwargs["use_full_records"] = False
+            elif req_user and not default_df_user:
+                fetch_kwargs["use_full_records"] = False
+        elif resolved_provider == "arcade_qr":
+            fetch_kwargs["qr_payload"] = qr_payload
+
+        snapshot = await adapter.fetch_player_snapshot(account, **fetch_kwargs)
+        saved_count = self.store.save_player_snapshot(snapshot, replace=True)
+
+        result_payload: dict[str, Any] = {
+            "provider": resolved_provider,
+            "account_key": snapshot.account_key,
+            "display_name": snapshot.display_name,
+            "total_rating": snapshot.total_rating,
+            "b35_rating": snapshot.b35_rating,
+            "b15_rating": snapshot.b15_rating,
+            "b35_floor": snapshot.b35_floor,
+            "b15_floor": snapshot.b15_floor,
+            "scores_saved": saved_count,
+            "is_full_records": snapshot.is_full_records,
+            "synced_at": snapshot.synced_at.isoformat(),
+            "catalog": catalog_result.model_dump(mode="json"),
+        }
+
+        lines = [
+            f"### 同步完成 · `{snapshot.account_key}`",
+            (
+                f"- **成绩来源**：`{resolved_provider}`"
+                f"（{'全量历史记录' if snapshot.is_full_records else '公开 B50'}）"
+                f" ｜ 保存 **`{saved_count}`** 条成绩至本地 SQLite"
+            ),
+            (
+                f"- **Rating**：**`{snapshot.total_rating}`**"
+                f"（B35 `{snapshot.b35_rating}` / 地板 `{snapshot.b35_floor}`"
+                f" ｜ B15 `{snapshot.b15_rating}` / 地板 `{snapshot.b15_floor}`）"
+            ),
+            (
+                f"- **曲库底座**：共 `{catalog_result.total_charts}` 张谱面"
+                f"（曲库 `{catalog_result.catalog_status}` / 统计 `{catalog_result.stats_status}`"
+                f" / Tag `{catalog_result.tags_status}`，Tag 覆盖率 `{catalog_result.tag_match_rate:.1%}`）"
+            ),
+        ]
+        return _combine_md_and_json("\n".join(lines), result_payload), result_payload
+
+    # ------------------------------------------------------------------
+    # Tool 6: Manage User Prefs (Peers / Blacklists / Playlists)
+    # ------------------------------------------------------------------
+
+    async def manage_user_prefs(
+        self,
+        action: str,
+        *,
+        payload: dict[str, Any] | None = None,
+        account: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """Manage L2 peer group members, blacklists, and saved arcade push playlists."""
+        act = action.strip().lower()
+        data = dict(payload or {})
+        account_key = self._resolve_account_key(account)
+
+        if act == "add_peer":
+            peer_account = str(data.get("account") or "").strip()
+            if not peer_account:
+                raise ValueError("`add_peer` requires payload.account (Diving-Fish username or LXNS friend_code).")
+            provider = str(data.get("provider") or "diving_fish").strip().lower()
+            if provider not in ("diving_fish", "lxns"):
+                raise ValueError(f"Unsupported peer provider {provider!r}. Use 'diving_fish' or 'lxns'.")
+            peer_id = str(data.get("peer_id") or f"{provider}:{peer_account}").strip()
+            note = str(data.get("note") or "").strip()
+            member = PeerGroupMember(peer_id=peer_id, provider=provider, account=peer_account, note=note)
+            self.store.add_peer(member)
+            res: dict[str, Any] = {"action": act, "peer": member.model_dump(mode="json")}
+            if data.get("refresh"):
+                _, refresh_res = await self._refresh_peers(target_peer_id=peer_id)
+                res["refresh"] = refresh_res
+            return _combine_md_and_json(f"已添加 L2 标杆玩家：`{peer_id}`（{provider}）", res), res
+
+        if act == "remove_peer":
+            peer_id = str(data.get("peer_id") or "").strip()
+            if not peer_id and data.get("account"):
+                provider = str(data.get("provider") or "diving_fish").strip().lower()
+                peer_id = f"{provider}:{str(data['account']).strip()}"
+            if not peer_id:
+                raise ValueError("`remove_peer` requires payload.peer_id (or provider + account).")
+            removed = self.store.remove_peer(peer_id)
+            res = {"action": act, "peer_id": peer_id, "removed": removed}
+            msg = f"已移除标杆玩家：`{peer_id}`" if removed else f"未找到标杆玩家：`{peer_id}`"
+            return _combine_md_and_json(msg, res), res
+
+        if act == "refresh_peers":
+            target_peer_id = str(data.get("peer_id") or "").strip() or None
+            md, res = await self._refresh_peers(target_peer_id=target_peer_id)
+            return _combine_md_and_json(md, res), res
+
+        if act in ("block_chart", "unblock_chart"):
+            targets = _extract_str_list(data, "chart_uids", "charts", "chart_uid", "chart")
+            if not targets and data.get("song_query"):
+                level = parse_difficulty(data.get("difficulty"))
+                found = self.store.search_charts(str(data["song_query"]), level_index=level, limit=1)
+                if not found:
+                    raise ValueError(f"未找到可操作的谱面：`{data['song_query']}`")
+                targets = [found[0].chart_uid]
+            if not targets:
+                raise ValueError(f"`{act}` requires payload.chart_uid / chart_uids / song_query.")
+            prefs = self.store.get_user_prefs(account_key)
+            current = list(prefs.blocked_charts)
+            if act == "block_chart":
+                for t in targets:
+                    if t not in current:
+                        current.append(t)
+                msg = f"已拉黑谱面：{', '.join(targets)}"
+            else:
+                target_set = set(targets)
+                current = [c for c in current if c not in target_set]
+                msg = f"已取消拉黑谱面：{', '.join(targets)}"
+            prefs = prefs.model_copy(update={"blocked_charts": current})
+            self.store.save_user_prefs(prefs)
+            res = {"action": act, "account_key": account_key, "blocked_charts": current}
+            return _combine_md_and_json(msg, res), res
+
+        if act in ("block_tag", "unblock_tag"):
+            targets = _extract_str_list(data, "tags", "tag")
+            if not targets:
+                raise ValueError(f"`{act}` requires payload.tag or payload.tags.")
+            prefs = self.store.get_user_prefs(account_key)
+            current = list(prefs.blocked_tags)
+            if act == "block_tag":
+                for t in targets:
+                    if t not in current:
+                        current.append(t)
+                msg = f"已拉黑标签：{', '.join(targets)}"
+            else:
+                target_set = set(targets)
+                current = [t for t in current if t not in target_set]
+                msg = f"已取消拉黑标签：{', '.join(targets)}"
+            prefs = prefs.model_copy(update={"blocked_tags": current})
+            self.store.save_user_prefs(prefs)
+            res = {"action": act, "account_key": account_key, "blocked_tags": current}
+            return _combine_md_and_json(msg, res), res
+
+        if act == "save_playlist":
+            name = str(data.get("name") or "").strip()
+            chart_uids = _extract_str_list(data, "chart_uids", "charts")
+            if not name:
+                raise ValueError("`save_playlist` requires payload.name.")
+            playlist_id = str(data.get("id") or data.get("playlist_id") or uuid.uuid4().hex[:8]).strip()
+            raw_status = data.get("status")
+            status_map = (
+                {str(k): str(v) for k, v in raw_status.items()}
+                if isinstance(raw_status, dict)
+                else {uid: "todo" for uid in chart_uids}
+            )
+            playlist = Playlist(
+                id=playlist_id,
+                account_key=account_key,
+                name=name,
+                chart_uids=chart_uids,
+                status=status_map,
+                created_at=datetime.now(timezone.utc),
+            )
+            self.store.save_playlist(playlist)
+            res = {"action": act, "playlist": playlist.model_dump(mode="json")}
+            msg = f"已保存歌单 **{name}**（ID `{playlist_id}`，共 `{len(chart_uids)}` 首）"
+            return _combine_md_and_json(msg, res), res
+
+        if act == "update_playlist_status":
+            playlist_id = str(data.get("playlist_id") or data.get("id") or "").strip()
+            if not playlist_id:
+                raise ValueError("`update_playlist_status` requires payload.playlist_id (or id).")
+            playlist = self.store.get_playlist(playlist_id)
+            if playlist is None:
+                raise ValueError(f"未找到歌单 `{playlist_id}`。")
+            updated_status = dict(playlist.status)
+            if isinstance(data.get("statuses"), dict):
+                for k, v in data["statuses"].items():
+                    updated_status[str(k)] = str(v)
+            elif data.get("chart_uid") and data.get("status") is not None:
+                updated_status[str(data["chart_uid"]).strip()] = str(data["status"]).strip()
+            else:
+                raise ValueError("`update_playlist_status` requires (chart_uid + status) or statuses dict.")
+            updated = playlist.model_copy(update={"status": updated_status})
+            self.store.save_playlist(updated)
+            res = {"action": act, "playlist": updated.model_dump(mode="json")}
+            msg = f"已更新歌单 **{updated.name}**（ID `{playlist_id}`）的打卡状态。"
+            return _combine_md_and_json(msg, res), res
+
+        if act == "delete_playlist":
+            playlist_id = str(data.get("playlist_id") or data.get("id") or "").strip()
+            if not playlist_id:
+                raise ValueError("`delete_playlist` requires payload.playlist_id (or id).")
+            deleted = self.store.delete_playlist(playlist_id)
+            res = {"action": act, "playlist_id": playlist_id, "deleted": deleted}
+            msg = f"已删除歌单 `{playlist_id}`。" if deleted else f"未找到歌单 `{playlist_id}`。"
+            return _combine_md_and_json(msg, res), res
+
+        if act == "list":
+            peers = self.store.list_peers()
+            prefs = self.store.get_user_prefs(account_key)
+            playlists = self.store.list_playlists(account_key)
+            res = {
+                "action": act,
+                "account_key": account_key,
+                "peers": [p.model_dump(mode="json") for p in peers],
+                "prefs": prefs.model_dump(mode="json"),
+                "playlists": [pl.model_dump(mode="json") for pl in playlists],
+            }
+            lines = [
+                f"### 偏好设置与歌单概览 · `{account_key}`",
+                f"- **L2 标杆玩家**：`{len(peers)}` 人"
+                + (f"（{', '.join(p.peer_id for p in peers)}）" if peers else ""),
+                f"- **黑名单谱面**：`{len(prefs.blocked_charts)}` 首 ｜ **黑名单标签**：`{len(prefs.blocked_tags)}` 个",
+                f"- **已保存歌单**：`{len(playlists)}` 个"
+                + (f"（{', '.join(f'{pl.name}[{pl.id}]' for pl in playlists)}）" if playlists else ""),
+            ]
+            return _combine_md_and_json("\n".join(lines), res), res
+
+        raise ValueError(
+            f"Unsupported manage_user_prefs action {action!r}. "
+            f"Valid actions: {', '.join(VALID_PREF_ACTIONS)}"
+        )
+
+    async def _refresh_peers(
+        self,
+        *,
+        target_peer_id: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        peers = self.store.list_peers()
+        if target_peer_id is not None:
+            peers = [p for p in peers if p.peer_id == target_peer_id]
+            if not peers:
+                raise ValueError(f"未找到标杆玩家 `{target_peer_id}`。")
+
+        charts = self.store.get_charts()
+        source_index = build_source_id_index(charts)
+        refreshed: list[dict[str, Any]] = []
+        errors: list[dict[str, str]] = []
+
+        for peer in peers:
+            try:
+                adapter = self.registry.get_score(peer.provider)
+                snap = await adapter.fetch_peer_bests(
+                    peer.account,
+                    charts_by_source_id=source_index,
+                )
+                b50_scores = [s for s in snap.scores if s.in_b50] or snap.scores
+                count = self.store.save_peer_bests(
+                    peer.peer_id,
+                    b50_scores,
+                    last_rating=snap.total_rating,
+                )
+                refreshed.append(
+                    {
+                        "peer_id": peer.peer_id,
+                        "provider": peer.provider,
+                        "last_rating": snap.total_rating,
+                        "scores_saved": count,
+                    }
+                )
+            except Exception as exc:  # noqa: BLE001 - continue refreshing remaining peers
+                errors.append({"peer_id": peer.peer_id, "error": str(exc)})
+
+        lines = [
+            f"已刷新 L2 标杆玩家：成功 **`{len(refreshed)}`** / 共 `{len(peers)}` 人"
+            + (f"，失败 `{len(errors)}` 人" if errors else "")
+        ]
+        for item in refreshed:
+            lines.append(f"- ✅ `{item['peer_id']}` — Rating `{item['last_rating']}`（{item['scores_saved']} 首）")
+        for err in errors:
+            lines.append(f"- ❌ `{err['peer_id']}` — {err['error']}")
+
+        res = {
+            "action": "refresh_peers",
+            "total": len(peers),
+            "refreshed": refreshed,
+            "errors": errors,
+        }
+        return "\n".join(lines), res
+
+
+def _extract_str_list(data: dict[str, Any], *keys: str) -> list[str]:
+    result: list[str] = []
+    seen: set[str] = set()
+    for key in keys:
+        val = data.get(key)
+        if val is None:
+            continue
+        items = [val] if isinstance(val, str) else list(val) if isinstance(val, (list, tuple, set)) else []
+        for item in items:
+            text = str(item).strip()
+            if text and text not in seen:
+                seen.add(text)
+                result.append(text)
+    return result
+
+
+__all__ = [
+    "RecommenderService",
+    "VALID_PREF_ACTIONS",
+    "parse_difficulty",
+]
