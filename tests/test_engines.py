@@ -599,11 +599,13 @@ def test_peer_bucket_parsing() -> None:
 
 
 def test_peer_b50_l1_fallback_and_user_status_annotations() -> None:
-    # Target bucket 14000-14500 -> mid=14250 -> target_r=285 -> ds_center ≈ 12.9 (12.3..13.4).
+    # Target bucket 14000-14500 -> low/50 = 280 -> min achievable SSS+ ds is 12.5 (12.4 caps at 279).
+    c_too_low = _make_chart("b35_low:dx:3", ds=12.4, is_new=False, cnt=99999, sssp_rate=0.95, sss_rate=0.99)
+    c_too_low_14500 = _make_chart("b35_128:sd:3", ds=12.8, is_new=False, cnt=99999, sssp_rate=0.95, sss_rate=0.99)
     c_in_b50 = _make_chart("b35_a:dx:3", ds=13.0, is_new=False, cnt=5000, sssp_rate=0.55, sss_rate=0.80)
     c_patch = _make_chart("b35_b:dx:3", ds=13.0, is_new=False, cnt=4500, sssp_rate=0.50, sss_rate=0.75)
     c_unplayed = _make_chart("b15_a:dx:3", ds=13.1, is_new=True, cnt=4000, sssp_rate=0.60, sss_rate=0.85)
-    charts = [c_in_b50, c_patch, c_unplayed]
+    charts = [c_too_low, c_too_low_14500, c_in_b50, c_patch, c_unplayed]
 
     s_b50 = _make_score("b35_a:dx:3", 13.0, 100.5, is_b15=False, in_b50=True)
     s_patch = _make_score("b35_b:dx:3", 13.0, 99.6, is_b15=False, in_b50=False)
@@ -623,8 +625,15 @@ def test_peer_b50_l1_fallback_and_user_status_annotations() -> None:
 
     assert report.target_bucket == "14000-14500"
     assert "L1_global_fallback" in report.source_layers_used
-    assert len(report.b35_entries) == 2
+    assert len(report.b35_entries) == 3
     assert len(report.b15_entries) == 1
+    assert all(calc_chart_rating(e.ds, 100.5) >= 280 for e in report.b35_entries + report.b15_entries)
+    assert "b35_low:dx:3" not in {e.chart_uid for e in report.b35_entries}
+
+    # Regression for 14500-15000: low/50 = 290 -> 12.8 caps at 288 and must be excluded.
+    report_14500 = engine.get_peer_b50_reference(snapshot, charts, target_rating_bucket="14500-15000")
+    assert all(calc_chart_rating(e.ds, 100.5) >= 290 for e in report_14500.b35_entries + report_14500.b15_entries)
+    assert "b35_128:sd:3" not in {e.chart_uid for e in report_14500.b35_entries}
 
     b35_by_uid = {e.chart_uid: e for e in report.b35_entries}
     assert b35_by_uid["b35_a:dx:3"].user_status == "in_b50"

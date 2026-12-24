@@ -20,7 +20,7 @@ from pathlib import Path
 from statistics import median
 from typing import Literal
 
-from maimai_recommender_mcp.data.rating import calc_target_gains
+from maimai_recommender_mcp.data.rating import calc_chart_rating, calc_target_gains
 from maimai_recommender_mcp.data.store import SQLiteStore
 from maimai_recommender_mcp.engine.talent_tree import is_utage_chart
 from maimai_recommender_mcp.schema import (
@@ -33,6 +33,22 @@ from maimai_recommender_mcp.schema import (
 
 BUCKET_SIZE = 500
 _BUCKET_RE = re.compile(r"^\s*(\d+)\s*[-_~]\s*(\d+)\s*$")
+_SSSP_MULTIPLIER = 22.512
+
+
+def _l1_ds_bounds(low: int, high: int) -> tuple[float, float]:
+    """Compute L1 fallback `ds` bounds where every chart can reach `low / 50` at SSS+ (100.5%)."""
+    min_rating = max(0.0, low / 50.0)
+    min_rating_int = math.ceil(min_rating - 1e-9)
+    min_achievable_ds = math.ceil((min_rating / _SSSP_MULTIPLIER) * 10.0 - 1e-9) / 10.0
+    ds_low = max(1.0, round(min_achievable_ds, 1))
+    while ds_low < 15.0 and calc_chart_rating(ds_low, 100.5) < min_rating_int:
+        ds_low = round(ds_low + 0.1, 1)
+
+    mid_rating = (low + high) / 2.0
+    ds_center = (mid_rating / 50.0) / 22.1
+    ds_high = min(15.0, max(ds_low, round(ds_center + 0.5, 1)))
+    return round(ds_low, 1), round(ds_high, 1)
 
 
 @dataclass(frozen=True)
@@ -223,12 +239,7 @@ class PeerB50Engine:
         limit: int,
     ) -> dict[str, PeerFreqItem]:
         """Zero-config L1 fallback selecting high-popularity, high-rank charts in target `ds` range."""
-        mid_rating = (low + high) / 2.0
-        target_chart_rating = mid_rating / 50.0
-        # SSS+ is ~22.512 * ds, SSS is ~21.6 * ds -> 22.1 sits cleanly between them.
-        ds_center = target_chart_rating / 22.1
-        ds_low = max(1.0, round(ds_center - 0.6, 1))
-        ds_high = min(15.0, round(ds_center + 0.5, 1))
+        ds_low, ds_high = _l1_ds_bounds(low, high)
 
         want_new = pool_filter == "b15"
         pool_charts = [
@@ -373,11 +384,10 @@ class PeerB50Engine:
 
         if used_l1_fallback:
             source_layers_used.append("L1_global_fallback")
-            mid = (low + high) / 2.0
-            ds_center = (mid / 50.0) / 22.1
+            ds_low, ds_high = _l1_ds_bounds(low, high)
             notes.append(
                 f"当前分段 {bucket_str} 暂无 L2/L3 标杆样本，已自动启用 L1 全网热门高评级基线兜底"
-                f"（等效定数区间约 {max(1.0, ds_center - 0.6):.1f}~{min(15.0, ds_center + 0.5):.1f}）。"
+                f"（等效定数区间约 {ds_low:.1f}~{ds_high:.1f}）。"
             )
 
         b35_raw.sort(key=lambda x: (x.freq, x.sample_count, x.median_acc or 0.0), reverse=True)
