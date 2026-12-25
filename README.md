@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2.0%2B-6366F1?style=flat-square&logoColor=white" alt="MCP 2.0+" />
   <img src="https://img.shields.io/badge/Data-水鱼%20%7C%20落雪%20%7C%20DXRating-0EA5E9?style=flat-square" alt="Data Sources" />
-  <img src="https://img.shields.io/badge/Tests-132%20passed-22C55E?style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/badge/Tests-193%20passed-22C55E?style=flat-square" alt="Tests" />
   <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="License: MIT" />
 </p>
 
@@ -55,10 +55,10 @@
 
 | 功能模块 | 能为你做什么 |
 | :--- | :--- |
-| **🕸️ 个人天赋树 & 能力雷达图** | 根据你打过的歌，从 **点击底力 / 星星滑键 / 长条触控 / 绝赞抗压 / 耐力物量 / 速度节奏** 六个维度画出专属**圆形能力雷达图**，并结合社区谱面标签，一眼看清你擅长什么、怕什么配置。 |
-| **📊 按定数分档推歌（拒绝低分刷屏）** | 每 `0.1` 定数单独成档，先挑出全网公认好打的歌，再按你的个人手感重排，并直接标出打到 `SSS` / `SSS+` 各能净涨几分。<br>• **自动阶梯模式**：直接说「我想冲 15000」，即使现在才 10000 分，也会自动拆出合理的近期阶段目标，允许适度小越级，不强推打不动的高难曲。<br>• **自选区间模式**：想精准刷某几档（例如「只看 `13.6 ~ 13.8` 的新歌」），一句话直达。 |
-| **👥 一键抄同分段 B50 作业** | 想知道同分段或高一点分段的人都在靠哪些歌上分？一键列出该分段出现频率最高的 B35 / B15 热门吃分曲，并自动对照你的成绩标出**「已进 B50 / 打过可补分 / 还没打过」**。支持添加群友或大佬的公开查分账号一起参考，没加好友时也能直接用全网数据开箱即用。 |
-| **🔌 多平台导分 & 本地记忆** | 支持从 **水鱼查分器**、**落雪查分器** 或 **国服机台登录二维码** 更新成绩，最新成绩会自动保存在本地，平时聊天问歌秒出结果。还可以随时让 AI 帮你**拉黑讨厌的歌/谱面类型**，或把今晚想打的歌存成**机厅待推歌单**。 |
+| **🕸️ 个人天赋树 & 7 维能力雷达图** | 基于本地全量曲库分位数动态标定（消除高低难度/SD-DX 偏差），从 **点击底力 / 星星滑键 / 长条触控 / 绝赞密度 / 耐力物量 / 高速爆发 / 低中速控准** **7 个维度**画出专属**圆形能力雷达图**（支持定数贴合权重 `w_level` 与 B50-only 正向优势牵引；无中文字体环境自动回退高清矢量 SVG）。 |
+| **📊 按定数分档推歌（拒绝低分刷屏）** | 每 `0.1` 定数单独成档，自动平滑拆解阶段目标，并结合 14 档全网成绩分布自适应召回（高定数自动切换 `SSS / SS / S+` 率）。`pool="auto"` 自动优先推送**地板更低**的池子，未满 50 首时提示 B35/B15 **剩余空槽数与补槽收益**。 |
+| **👥 一键抄同分段 B50 作业** | 想知道同分段或高一点分段的人都在靠哪些歌上分？一键列出该分段出现频率最高的 B35 / B15 热门吃分曲，并自动对照你的成绩标出**「已进 B50 / 打过可补分 / 还没打过」**。支持添加群友或大佬的公开查分账号一起参考，窄区间自动收窄邻近容差并标注聚合 Rating 范围，没加好友也能用全网数据开箱即用。 |
+| **🔌 多平台导分、智能分流 & 中文别名** | 支持从 **水鱼查分器**、**落雪查分器**（支持开发者密钥与个人 API 密钥 `LXNS_TOKEN_TYPE=personal`）或 **国服机台登录二维码** 更新成绩；内置 **防呆网络分流**（国内直连、海外 DXRating 自动走 HTTP/SOCKS5 代理且超时自动优雅降级），并默认融合落雪免鉴权**国服中文外号别名库**。 |
 
 ---
 
@@ -92,8 +92,8 @@
 
 | 你可以对 AI 说… | 对应功能 | 作用说明 |
 | :--- | :--- | :--- |
-| 「看看我的舞萌天赋树 / 能力雷达图」 | `get_player_talent_tree` | 分析你的六维强弱项、B35/B15 地板缺口，并直接生成一张高清圆形雷达图。 |
-| 「我想冲 15000，推荐几个定数档的歌」<br>「只看 13.7 到 13.8 的 B15 新歌」 | `recommend_by_ds_tiers` | 按每 `0.1` 定数分档推歌；支持自动阶段目标、自选定数区间、专挑差一点的补分曲，或专练短板曲。 |
+| 「看看我的舞萌天赋树 / 能力雷达图」 | `get_player_talent_tree` | 分析你的 **7 维**强弱项、B35/B15 地板缺口与空槽收益，并异步生成高清圆形雷达图（无中文字体时自动回退 SVG）。 |
+| 「我想冲 15000，推荐几个定数档的歌」<br>「只看 13.7 到 13.8 的 B15 新歌」 | `recommend_by_ds_tiers` | 按每 `0.1` 定数分档推歌；`pool="auto"` 地板低者优先，支持平滑阶梯目标、自选定数区间、补分曲或短板曲。 |
 | 「14500 分段的人 B50 都在打什么歌？」 | `get_peer_b50_reference` | 一键生成目标分段的高频 B35 / B15 参考榜，并标注你哪些已经打过、哪些还没吃分。 |
 | 「帮我看看《XXX》适不适合我打，能涨几分？」 | `explain_chart_fit` | 单曲深度体检：告诉你这首歌算不算水谱、贴不贴合你的手感、打到各个评级能净涨多少分。 |
 | 「同步一下我最新的水鱼 / 落雪成绩」<br>「用这个国服二维码更新我的成绩」 | `sync_player_data` | 从水鱼、落雪或国服登录二维码更新本地保存的最新成绩与曲库数据。 |
@@ -133,15 +133,23 @@ uv sync --extra qr
 
 | 配置项 | 建议 | 默认值 | 用途说明 |
 | :--- | :---: | :--- | :--- |
-| `DEFAULT_PROVIDER` | 可选 | `diving_fish` | 默认查分平台：`diving_fish`（水鱼）或 `lxns`（落雪） |
-| `DIVING_FISH_USERNAME` | 推荐 | — | 你的水鱼用户名（读取公开 B50） |
-| `DIVING_FISH_IMPORT_TOKEN` | 推荐 | — | 水鱼个人「成绩导入 Token」（填上后能读全量历史成绩，解锁“差一点补分榜”和更准的雷达图） |
-| `LXNS_FRIEND_CODE` | 可选 | — | 你的落雪好友码（用落雪时填写） |
-| `LXNS_API_TOKEN` | 可选 | — | 落雪个人 API 密钥 |
+| `DEFAULT_PROVIDER` | 可选 | `diving_fish` | 默认查分平台：`diving_fish`、`lxns` 或 `arcade_qr` |
+| `DIVING_FISH_USERNAME` | 推荐 | — | 你的水鱼用户名（大小写不敏感；读取公开 B50） |
+| `DIVING_FISH_IMPORT_TOKEN` | 推荐 | — | 水鱼个人「成绩导入 Token」（可单独填写，解锁全量历史成绩与更准的雷达图） |
+| `LXNS_FRIEND_CODE` | 可选 | — | 你的落雪好友码（开发者密钥模式必填） |
+| `LXNS_API_TOKEN` | 可选 | — | 落雪 API 密钥 |
+| `LXNS_TOKEN_TYPE` | 可选 | `developer` | 落雪密钥类型：`developer`（开发者密钥）或 `personal`（网页个人中心创建的个人 API 密钥） |
+| `ENABLE_LXNS_ALIASES` | 可选 | `true` | 是否自动融合落雪免鉴权国服中文别名库（方便搜外号） |
+| `NETWORK_MODE` | 可选 | `auto` | 防呆网络分流：`auto`（国内水鱼/落雪强制直连、海外 DXRating 自动走代理）｜ `direct` ｜ `proxy_all` |
+| `OVERSEAS_PROXY` | 可选 | *自动检测* | 海外代理地址（支持 HTTP / SOCKS5，如 `socks5://127.0.0.1:7897`）；留空自动读取系统 `HTTPS_PROXY`/`ALL_PROXY`，连不上时也会自动优雅降级不阻断主同步 |
+| `DIVING_FISH_BASE_URL` / `LXNS_BASE_URL` / `DXRATING_DATA_URL` | 可选 | 官方地址 | 可选反代或国内镜像覆写地址 |
+| `RADAR_FONT_PATH` | 可选 | *自动探测* | 自定义中文字体文件路径（用于 Pillow 渲染 PNG 雷达图；无中文字体时自动回退矢量 SVG） |
+| `QR_ALLOW_LOCAL_FILE` | 可选 | *按传输自动* | 是否允许 `qr_payload` 读本地图片路径（`stdio` 默认 `true`，远端 `streamable-http` 默认 `false` 防任意文件读取） |
+| `QR_MAX_IMAGE_BYTES` | 可选 | `5242880` | 二维码图片最大允许体积（字节，默认 5 MiB） |
 | `MCP_TRANSPORT` | 可选 | `stdio` | 连接方式：本地用 `stdio`，远端服务用 `streamable-http` |
 | `MCP_HOST` / `MCP_PORT` | 可选 | `127.0.0.1` / `8765` | 远端 HTTP 模式下的地址和端口 |
 | `MCP_AUTH_TOKEN` | 可选 | — | HTTP 模式的可选访问密钥（设置后需携带 `Authorization: Bearer <token>`；绑定非本机地址时强烈建议开启） |
-| `DATA_DIR` | 可选 | `~/.local/share/maimai-recommender-mcp` | 本地成绩、歌单和缓存的保存文件夹 |
+| `DATA_DIR` | 可选 | `~/.local/share/maimai-recommender-mcp` | 本地成绩、歌单和缓存的保存文件夹（POSIX 下 SQLite 文件权限自动设为 `0600`） |
 
 ---
 
@@ -223,7 +231,7 @@ flowchart LR
 
     subgraph Core["本地存储与分析引擎"]
         DB[("本地 SQLite\n曲库宽表 / 离线最新成绩\n参考好友 / 黑名单 / 歌单")]
-        E1["天赋树引擎\n六维能力 + 个人体感难度"]
+        E1["天赋树引擎\n7 维能力 + 个人体感难度"]
         E2["同分段参考引擎\n参考好友 + 静态快照 + 全网兜底"]
         E3["分档推荐引擎\n自动阶梯 + 每 0.1 定数排序"]
         Viz["雷达图渲染\n高清 PNG / SVG"]
