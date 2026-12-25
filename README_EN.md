@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2.0%2B-6366F1?style=flat-square&logoColor=white" alt="MCP 2.0+" />
   <img src="https://img.shields.io/badge/Data-DivingFish%20%7C%20LXNS%20%7C%20DXRating-0EA5E9?style=flat-square" alt="Data Sources" />
-  <img src="https://img.shields.io/badge/Tests-127%20passed-22C55E?style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/badge/Tests-132%20passed-22C55E?style=flat-square" alt="Tests" />
 </p>
 
 </div>
@@ -41,7 +41,7 @@
 - [✨ Overview / 双语简介](#overview)
 - [🚀 Key Features](#features)
 - [💬 Example Output](#preview)
-- [🛠️ What Your AI Can Do (6 Tools)](#tools)
+- [🛠️ What Your AI Can Do (8 Tools)](#tools)
 - [📦 Quick Start (Install & Configure)](#setup)
 - [🔗 Connect to Muse](#muse)
 - [🧩 Advanced & Developer Notes](#advanced)
@@ -84,7 +84,7 @@ B35 Floor: 287 | B15 Floor: 285 | Stage Target: 15000 | Range: 13.1 ~ 13.8
 ---
 
 <a id="tools"></a>
-## 🛠️ What Your AI Can Do (6 Tools)
+## 🛠️ What Your AI Can Do (8 Tools)
 
 Just chat naturally — your AI picks the right tool automatically:
 
@@ -95,7 +95,9 @@ Just chat naturally — your AI picks the right tool automatically:
 | *"What B50 songs do 14500 players play?"* | `get_peer_b50_reference` | Generates high-frequency B35/B15 reference staples for any 500-Rating bracket with your status attached. |
 | *"Is song XXX good for me to push?"* | `explain_chart_fit` | Single-chart checkup showing official vs. global vs. personal difficulty and exact Rating gains per rank. |
 | *"Sync my latest Diving-Fish / LXNS scores"*<br>*"Update my scores with this CN QR"* | `sync_player_data` | Pulls and saves your latest scores and song catalog locally. |
-| *"Never recommend this song again"*<br>*"Add friend xxx as a peer / save playlist"* | `manage_user_prefs` | Manages blocked songs/tags, reference peer accounts, and arcade push playlists. |
+| *"Add friend xxx as a peer / refresh peers"* | `manage_peer_group` | Lists, adds, removes, and refreshes public B50 accounts used for L2 peer references. |
+| *"Block this song / exclude stamina charts"* | `manage_blacklist` | Lists, blocks, or unblocks charts and canonical DXRating tags from future recommendations. |
+| *"Save tonight's push list / mark it done"* | `manage_playlists` | Lists, saves, updates completion status, or deletes your arcade push playlists. |
 
 ---
 
@@ -136,6 +138,7 @@ Copy `.env.example` to `.env` and fill in your preferred score tracker:
 | `LXNS_API_TOKEN` | Optional | — | Your LXNS API token |
 | `MCP_TRANSPORT` | Optional | `stdio` | `stdio` (local) or `streamable-http` (remote) |
 | `MCP_HOST` / `MCP_PORT` | Optional | `127.0.0.1` / `8765` | Host and port for HTTP mode |
+| `MCP_AUTH_TOKEN` | Optional | — | Optional Bearer token for HTTP mode (enforces `Authorization: Bearer <token>`; strongly recommended on non-loopback hosts) |
 | `DATA_DIR` | Optional | `~/.local/share/maimai-recommender-mcp` | Local folder for saved scores, playlists, and cache |
 
 ---
@@ -183,6 +186,8 @@ MCP_TRANSPORT=streamable-http MCP_HOST=127.0.0.1 MCP_PORT=8765 uv run maimai-rec
   }
 }
 ```
+
+> **Security Tip**: On loopback (`127.0.0.1`), HTTP mode stays zero-config with no auth required. If you bind to `0.0.0.0` or expose the server on a LAN/public network, set `MCP_AUTH_TOKEN` and pass `Authorization: Bearer <your-token>` from your MCP client.
 
 > **First-Time Tip**: Once connected, simply tell your AI **"Sync my maimai data"** — after the initial sync finishes in a few seconds, you're ready to generate radar charts, peer lists, and push plans anytime!
 

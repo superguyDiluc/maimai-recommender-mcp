@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2.0%2B-6366F1?style=flat-square&logoColor=white" alt="MCP 2.0+" />
   <img src="https://img.shields.io/badge/Data-水鱼%20%7C%20落雪%20%7C%20DXRating-0EA5E9?style=flat-square" alt="Data Sources" />
-  <img src="https://img.shields.io/badge/Tests-127%20passed-22C55E?style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/badge/Tests-132%20passed-22C55E?style=flat-square" alt="Tests" />
 </p>
 
 </div>
@@ -41,7 +41,7 @@
 - [✨ 简介 / Overview](#overview)
 - [🚀 核心功能](#features)
 - [💬 实际效果示例](#preview)
-- [🛠️ AI 可以帮你做什么（6 大工具）](#tools)
+- [🛠️ AI 可以帮你做什么（8 大工具）](#tools)
 - [📦 快速上手（安装与配置）](#setup)
 - [🔗 接入 Muse 教程](#muse)
 - [🧩 进阶与开发者说明](#advanced)
@@ -84,7 +84,7 @@
 ---
 
 <a id="tools"></a>
-## 🛠️ AI 可以帮你做什么（6 大工具）
+## 🛠️ AI 可以帮你做什么（8 大工具）
 
 接入后你只需要用自然语言聊天，AI 会自动调用对应的功能：
 
@@ -95,7 +95,9 @@
 | 「14500 分段的人 B50 都在打什么歌？」 | `get_peer_b50_reference` | 一键生成目标分段的高频 B35 / B15 参考榜，并标注你哪些已经打过、哪些还没吃分。 |
 | 「帮我看看《XXX》适不适合我打，能涨几分？」 | `explain_chart_fit` | 单曲深度体检：告诉你这首歌算不算水谱、贴不贴合你的手感、打到各个评级能净涨多少分。 |
 | 「同步一下我最新的水鱼 / 落雪成绩」<br>「用这个国服二维码更新我的成绩」 | `sync_player_data` | 从水鱼、落雪或国服登录二维码更新本地保存的最新成绩与曲库数据。 |
-| 「把这首歌拉黑别再推了」<br>「把群友 xxx 加进参考榜 / 存成今晚歌单」 | `manage_user_prefs` | 管理你的拉黑曲目/讨厌的谱面标签、同分段参考好友列表，以及机厅待推歌单。 |
+| 「把群友 xxx 加进参考榜 / 刷新标杆玩家成绩」 | `manage_peer_group` | 查看、添加、移除并刷新同分段参考好友（L2 标杆玩家）的公开 B50。 |
+| 「把这首歌 / 某类标签拉黑别再推了」 | `manage_blacklist` | 查看、拉黑或取消拉黑不想打的曲目和社区谱面标签（如错位、纵连、体力谱等）。 |
+| 「把今晚想打的歌存成歌单 / 标记这首打完了」 | `manage_playlists` | 查看、保存、更新打卡进度或删除你的机厅待推歌单。 |
 
 ---
 
@@ -136,6 +138,7 @@ uv sync --extra qr
 | `LXNS_API_TOKEN` | 可选 | — | 落雪个人 API 密钥 |
 | `MCP_TRANSPORT` | 可选 | `stdio` | 连接方式：本地用 `stdio`，远端服务用 `streamable-http` |
 | `MCP_HOST` / `MCP_PORT` | 可选 | `127.0.0.1` / `8765` | 远端 HTTP 模式下的地址和端口 |
+| `MCP_AUTH_TOKEN` | 可选 | — | HTTP 模式的可选访问密钥（设置后需携带 `Authorization: Bearer <token>`；绑定非本机地址时强烈建议开启） |
 | `DATA_DIR` | 可选 | `~/.local/share/maimai-recommender-mcp` | 本地成绩、歌单和缓存的保存文件夹 |
 
 ---
@@ -189,6 +192,8 @@ MCP_TRANSPORT=streamable-http MCP_HOST=127.0.0.1 MCP_PORT=8765 uv run maimai-rec
   }
 }
 ```
+
+> **远程暴露安全提示**：仅在本机 `127.0.0.1` 使用时默认免密零配置；如果需要监听 `0.0.0.0` 或部署到公网/局域网，请务必设置环境变量 `MCP_AUTH_TOKEN`，并在客户端请求头中带上 `Authorization: Bearer <你的密钥>`。
 
 > **首次使用小贴士**：接好后先对 AI 说一句 **「帮我同步一下舞萌数据」**，等几秒拉完曲库和最新成绩后，就可以随时查雷达图、抄同分段作业和要推分歌单啦！
 
