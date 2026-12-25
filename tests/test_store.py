@@ -459,3 +459,80 @@ def test_legacy_db_migration_dist_utage_removed_tags_and_source_ids(tmp_path: Pa
         # Re-upserting active chart restores is_removed=0.
         store.upsert_charts([old])
         assert {c.chart_uid for c in store.get_charts()} == {"old:sd:3", "active:dx:3"}
+
+
+def test_db_busy_timeout_permissions_like_escape_and_master_priority(tmp_path: Path) -> None:
+    import os
+    import stat
+
+    db_path = tmp_path / "secure.db"
+    with SQLiteStore(db_path) as store:
+        # R-15: busy_timeout == 5000
+        busy_timeout = store._conn.execute("PRAGMA busy_timeout;").fetchone()[0]
+        assert int(busy_timeout) == 5000
+
+        # R-14: POSIX DB file mode strictly 0o600
+        if os.name == "posix":
+            assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+        # R-17: literal % and _ matching + MASTER (3) preferred over Re:MASTER (4)
+        charts = [
+            CanonicalChart(
+                chart_uid="pct:dx:3",
+                title="100% Pure Love",
+                chart_type="dx",
+                level_index=3,
+                ds=12.0,
+            ),
+            CanonicalChart(
+                chart_uid="nopct:dx:3",
+                title="1000 Pure Love",
+                chart_type="dx",
+                level_index=3,
+                ds=12.0,
+            ),
+            CanonicalChart(
+                chart_uid="under:dx:3",
+                title="A_B Track",
+                chart_type="dx",
+                level_index=3,
+                ds=12.0,
+            ),
+            CanonicalChart(
+                chart_uid="nounder:dx:3",
+                title="AXB Track",
+                chart_type="dx",
+                level_index=3,
+                ds=12.0,
+            ),
+            CanonicalChart(
+                chart_uid="remas_song:dx:4",
+                title="DualDiffSong",
+                chart_type="dx",
+                level_index=4,
+                ds=14.2,
+            ),
+            CanonicalChart(
+                chart_uid="mas_song:dx:3",
+                title="DualDiffSong",
+                chart_type="dx",
+                level_index=3,
+                ds=13.7,
+            ),
+            CanonicalChart(
+                chart_uid="exp_song:dx:2",
+                title="DualDiffSong",
+                chart_type="dx",
+                level_index=2,
+                ds=11.5,
+            ),
+        ]
+        store.upsert_charts(charts)
+
+        assert [c.chart_uid for c in store.search_charts("100%")] == ["pct:dx:3"]
+        assert [c.chart_uid for c in store.search_charts("A_B")] == ["under:dx:3"]
+        assert [c.chart_uid for c in store.search_charts("DualDiffSong")] == [
+            "mas_song:dx:3",
+            "remas_song:dx:4",
+            "exp_song:dx:2",
+        ]

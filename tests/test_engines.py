@@ -937,3 +937,31 @@ def test_peer_b50_l2_aggregation_and_l3_snapshot_fusion(tmp_path: Path) -> None:
     assert report.b15_entries[0].chart_uid == "200:dx:3"
     assert report.b15_entries[0].source_layer == "hybrid"
     store.close()
+
+
+def test_peer_b50_narrow_bucket_excludes_distant_peer_and_reports_range() -> None:
+    store = SQLiteStore(":memory:")
+    c_far = _make_chart("far_14500:dx:3", ds=13.5, is_new=False)
+    c_near = _make_chart("near_14850:dx:3", ds=13.9, is_new=False)
+    charts = [c_far, c_near]
+
+    store.add_peer(PeerGroupMember(peer_id="p_far", provider="diving_fish", account="far", last_rating=14500))
+    store.add_peer(PeerGroupMember(peer_id="p_near", provider="diving_fish", account="near", last_rating=14850))
+    store.save_peer_bests("p_far", [_make_score("far_14500:dx:3", 13.5, 100.5)], last_rating=14500)
+    store.save_peer_bests("p_near", [_make_score("near_14850:dx:3", 13.9, 100.5)], last_rating=14850)
+
+    snapshot = PlayerSnapshot(
+        account_key="diving_fish:me",
+        source="diving_fish",
+        total_rating=15100,
+        b35_floor=300,
+        b15_floor=298,
+    )
+    engine = PeerB50Engine(store=store)
+    report = engine.get_peer_b50_reference(snapshot, charts, target_rating_bucket="15000-15200", pool="b35")
+
+    uids = [e.chart_uid for e in report.b35_entries]
+    assert "near_14850:dx:3" in uids
+    assert "far_14500:dx:3" not in uids
+    assert any("14850~14850" in note for note in report.notes)
+    store.close()

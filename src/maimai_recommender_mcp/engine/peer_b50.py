@@ -118,15 +118,19 @@ class PeerB50Engine:
         low: int,
         high: int,
         charts_by_uid: Mapping[str, CanonicalChart],
-    ) -> tuple[dict[str, PeerFreqItem], int]:
-        """Aggregate L2 `peer_bests` from SQLite matching or near `[low, high)`."""
+    ) -> tuple[dict[str, PeerFreqItem], int, tuple[int, int] | None]:
+        """Aggregate L2 `peer_bests` from SQLite matching or near `[low, high)`.
+
+        Uses narrowed nearby fallback tolerance `min(max(high - low, 100), 300)` so
+        narrow queries like `15000-15200` never pull in distant `14500` peers.
+        """
         if self.store is None:
-            return {}, 0
+            return {}, 0, None
 
         peers = self.store.list_peers()
         all_bests = self.store.get_peer_bests()
         if not peers or not all_bests:
-            return {}, 0
+            return {}, 0, None
 
         exact_peers = [
             p
@@ -139,6 +143,7 @@ class PeerB50Engine:
         if exact_peers:
             selected_peers = exact_peers
         else:
+            nearby_tol = min(max(high - low, 100), 300)
             nearby_peers = [
                 p
                 for p in peers
@@ -146,15 +151,17 @@ class PeerB50Engine:
                 and all_bests[p.peer_id]
                 and (
                     p.last_rating is None
-                    or (low - BUCKET_SIZE) <= p.last_rating <= (high + BUCKET_SIZE)
+                    or (low - nearby_tol) <= p.last_rating <= (high + nearby_tol)
                 )
             ]
             selected_peers = nearby_peers
 
         if not selected_peers:
-            return {}, 0
+            return {}, 0, None
 
         peer_count = len(selected_peers)
+        ratings = [p.last_rating for p in selected_peers if p.last_rating is not None]
+        rating_range = (min(ratings), max(ratings)) if ratings else None
         accs_by_uid: dict[str, list[float]] = {}
         pool_votes: dict[str, int] = {}
 
@@ -183,7 +190,7 @@ class PeerB50Engine:
                 sample_count=len(accs),
                 median_acc=round(float(median(accs)), 4),
             )
-        return items, peer_count
+        return items, peer_count, rating_range
 
     def _load_l3(
         self,
@@ -347,7 +354,7 @@ class PeerB50Engine:
             charts if isinstance(charts, Mapping) else {c.chart_uid: c for c in charts}
         )
         low, high = parse_peer_bucket(target_rating_bucket, rating)
-        l2_items, l2_count = self._aggregate_l2(low, high, charts_by_uid)
+        l2_items, l2_count, _rating_range = self._aggregate_l2(low, high, charts_by_uid)
         l3_items, l3_sample_size = self._load_l3(low, high, charts_by_uid)
         return self._fuse_l2_l3(l2_items, l2_count, l3_items, l3_sample_size)
 
@@ -367,7 +374,7 @@ class PeerB50Engine:
         low, high = parse_peer_bucket(target_rating_bucket, snapshot.total_rating)
         bucket_str = format_peer_bucket(low, high)
 
-        l2_items, l2_count = self._aggregate_l2(low, high, charts_by_uid)
+        l2_items, l2_count, l2_rating_range = self._aggregate_l2(low, high, charts_by_uid)
         l3_items, l3_sample_size = self._load_l3(low, high, charts_by_uid)
         fused = self._fuse_l2_l3(l2_items, l2_count, l3_items, l3_sample_size)
 
@@ -375,7 +382,12 @@ class PeerB50Engine:
         notes: list[str] = []
         if l2_items:
             source_layers_used.append("L2_peer_groups")
-            notes.append(f"已聚合 {l2_count} 位 L2 标杆玩家的 B50 数据。")
+            if l2_rating_range is not None:
+                notes.append(
+                    f"已聚合 {l2_count} 位 L2 标杆玩家的 B50 数据（Rating 范围 {l2_rating_range[0]}~{l2_rating_range[1]}）。"
+                )
+            else:
+                notes.append(f"已聚合 {l2_count} 位 L2 标杆玩家的 B50 数据。")
         if l3_items:
             source_layers_used.append("L3_snapshot")
             notes.append(f"已加载 L3 分段快照 {low}_{high}.json（样本量 {l3_sample_size}）。")

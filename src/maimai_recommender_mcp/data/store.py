@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 import time
 from collections.abc import Sequence
@@ -171,12 +172,19 @@ class SQLiteStore:
         self.db_path = str(db_path)
         if self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self.db_path)
+        self._conn = sqlite3.connect(self.db_path, timeout=10.0)
         self._conn.row_factory = sqlite3.Row
         self._conn.execute("PRAGMA foreign_keys = ON;")
+        self._conn.execute("PRAGMA busy_timeout = 5000;")
         if self.db_path != ":memory:":
             self._conn.execute("PRAGMA journal_mode = WAL;")
         self.init_schema()
+        if self.db_path != ":memory:" and os.name == "posix":
+            os.chmod(self.db_path, 0o600)
+            for suffix in ("-wal", "-shm"):
+                sidecar = Path(self.db_path + suffix)
+                if sidecar.exists():
+                    os.chmod(sidecar, 0o600)
 
     def init_schema(self) -> None:
         """Create all required tables/indexes and run idempotent column migrations."""
@@ -460,7 +468,8 @@ class SQLiteStore:
         q = query.strip()
         if not q:
             return []
-        like = f"%{q}%"
+        escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped}%"
         removed_clause = "" if include_removed else "AND is_removed = 0"
         level_clause = ""
         if level_index is not None:
@@ -476,8 +485,8 @@ class SQLiteStore:
                     SELECT 1 FROM json_each(source_ids_json)
                     WHERE CAST(value AS TEXT) = ?
                 )
-                OR title LIKE ? COLLATE NOCASE
-                OR aliases_json LIKE ? COLLATE NOCASE
+                OR title LIKE ? ESCAPE '\\' COLLATE NOCASE
+                OR aliases_json LIKE ? ESCAPE '\\' COLLATE NOCASE
             )
             {removed_clause}
             {level_clause}
@@ -490,7 +499,13 @@ class SQLiteStore:
                      WHEN LOWER(title) = LOWER(?) THEN 2
                      ELSE 3
                 END,
-                level_index DESC,
+                CASE level_index
+                    WHEN 3 THEN 0
+                    WHEN 4 THEN 1
+                    WHEN 2 THEN 2
+                    WHEN 1 THEN 3
+                    ELSE 4
+                END ASC,
                 ds DESC
             LIMIT ?
             """,
