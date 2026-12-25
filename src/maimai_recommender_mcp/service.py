@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import uuid
 from collections.abc import Sequence
 from datetime import datetime, timezone
@@ -73,20 +72,6 @@ _SHORT_DIFF: dict[int, str] = {
     3: "MAS",
     4: "Re:M",
 }
-
-VALID_PREF_ACTIONS: tuple[str, ...] = (
-    "add_peer",
-    "remove_peer",
-    "refresh_peers",
-    "block_chart",
-    "unblock_chart",
-    "block_tag",
-    "unblock_tag",
-    "save_playlist",
-    "update_playlist_status",
-    "delete_playlist",
-    "list",
-)
 
 
 def parse_difficulty(difficulty: str | int | None) -> int | None:
@@ -178,7 +163,7 @@ def _format_peer_b50_markdown(report: PeerB50Report) -> str:
             if e.target_gains:
                 gain_str = " ｜ " + " / ".join(f"{g.label} `+{g.gain}`" for g in e.target_gains)
             lines.append(
-                f"{idx}. **{e.title} [{short_diff} {e.chart_type.upper()}]** "
+                f"{idx}. **{e.title} [{short_diff} {e.chart_type.upper()}]** `{e.chart_uid}` "
                 f"`ds {e.ds:.1f} / 拟合 {fit_str}` ｜ 频度 `{e.freq * 100:.0f}%` ({e.source_layer}) "
                 f"｜ [{st}]{acc_str}{gain_str}"
             )
@@ -190,7 +175,7 @@ def _format_chart_fit_markdown(report: ChartFitReport, alternatives: Sequence[Ca
     diff_name = DIFFICULTY_NAMES.get(chart.level_index, str(chart.level_index))
     fit_str = f"{report.fit_diff:.2f}" if report.fit_diff is not None else "-"
     lines: list[str] = [
-        f"### 单曲深度体检 · {chart.title} [{diff_name} {chart.chart_type.upper()} / {report.pool.upper()}]",
+        f"### 单曲深度体检 · {chart.title} [{diff_name} {chart.chart_type.upper()} / {report.pool.upper()}] `{chart.chart_uid}`",
         f"**结论**：{report.verdict}",
         (
             f"- **三维难度**：官方 `ds {report.ds:.1f}` ｜ 拟合 `{fit_str}` ｜ "
@@ -239,16 +224,8 @@ def _format_chart_fit_markdown(report: ChartFitReport, alternatives: Sequence[Ca
     return "\n".join(lines)
 
 
-def _dump_json(payload: dict[str, Any]) -> str:
-    return json.dumps(payload, ensure_ascii=False, default=str)
-
-
-def _combine_md_and_json(markdown: str, payload: dict[str, Any]) -> str:
-    return f"{markdown}\n\n```json\n{_dump_json(payload)}\n```"
-
-
 class RecommenderService:
-    """High-level application service backing all 6 MCP tools."""
+    """High-level application service backing all 8 MCP tools."""
 
     def __init__(
         self,
@@ -372,11 +349,8 @@ class RecommenderService:
         if render_chart:
             image_payload = render_talent_radar(report)
 
-        payload_dict = report.model_dump(mode="json", exclude={"radar_svg"})
-        if image_payload is not None:
-            payload_dict["chart_mime_type"] = image_payload[1]
         md = _format_talent_tree_markdown(report)
-        return _combine_md_and_json(md, payload_dict), report, image_payload
+        return md, report, image_payload
 
     # ------------------------------------------------------------------
     # Tool 2: Peer B50 Reference
@@ -400,7 +374,7 @@ class RecommenderService:
             top_n=max(1, int(top_n)),
         )
         md = _format_peer_b50_markdown(report)
-        return _combine_md_and_json(md, report.model_dump(mode="json")), report
+        return md, report
 
     # ------------------------------------------------------------------
     # Tool 3: Per-0.1-ds Tiered Recommender
@@ -449,7 +423,7 @@ class RecommenderService:
             exclude_tags=exclude_tags,
         )
         md = format_tier_report_markdown(report)
-        return _combine_md_and_json(md, report.model_dump(mode="json")), report
+        return md, report
 
     # ------------------------------------------------------------------
     # Tool 4: Single-Chart Deep Fit Explanation
@@ -486,7 +460,7 @@ class RecommenderService:
         profile = self.talent_engine.build_profile(snapshot, charts)
         report = self.talent_engine.explain_chart_fit(selected, snapshot, profile)
         md = _format_chart_fit_markdown(report, alternatives=alternatives)
-        return _combine_md_and_json(md, report.model_dump(mode="json")), report
+        return md, report
 
     # ------------------------------------------------------------------
     # Tool 5: Sync Player Data (+ Catalog Cache Refresh)
@@ -563,183 +537,283 @@ class RecommenderService:
                 f" / Tag `{catalog_result.tags_status}`，Tag 覆盖率 `{catalog_result.tag_match_rate:.1%}`）"
             ),
         ]
-        return _combine_md_and_json("\n".join(lines), result_payload), result_payload
+        return "\n".join(lines), result_payload
 
     # ------------------------------------------------------------------
-    # Tool 6: Manage User Prefs (Peers / Blacklists / Playlists)
+    # Tool 6: Manage Peer Group (L2)
     # ------------------------------------------------------------------
 
-    async def manage_user_prefs(
+    async def manage_peer_group(
         self,
-        action: str,
         *,
-        payload: dict[str, Any] | None = None,
+        action: Literal["list", "add", "remove", "refresh"],
+        account: str | None = None,
+        provider: Literal["diving_fish", "lxns"] = "diving_fish",
+        peer_id: str | None = None,
+        note: str | None = None,
+        refresh_after_add: bool = False,
+    ) -> tuple[str, dict[str, Any]]:
+        """List, add, remove, or refresh L2 public peer group members."""
+        act = action.strip().lower()
+        prov = provider.strip().lower()
+        if prov not in ("diving_fish", "lxns"):
+            raise ValueError(f"Unsupported peer provider {provider!r}. Use 'diving_fish' or 'lxns'.")
+
+        if act == "list":
+            peers = self.store.list_peers()
+            res: dict[str, Any] = {
+                "action": act,
+                "peers": [p.model_dump(mode="json") for p in peers],
+            }
+            if not peers:
+                return "### L2 标杆玩家列表\n当前尚未添加任何标杆玩家（同分段参考会自动使用 L3 快照或 L1 全网数据兜底）。", res
+            lines = [f"### L2 标杆玩家列表（共 `{len(peers)}` 人）"]
+            for p in peers:
+                rating_str = f"Rating `{p.last_rating}`" if p.last_rating is not None else "未同步成绩"
+                note_str = f" ｜ 备注：{p.note}" if p.note else ""
+                lines.append(f"- `{p.peer_id}`（{p.provider} / `{p.account}`）— {rating_str}{note_str}")
+            return "\n".join(lines), res
+
+        if act == "add":
+            peer_account = (account or "").strip()
+            if not peer_account:
+                raise ValueError(
+                    "`add` 需要提供 `account`（水鱼用户名或落雪好友码）。"
+                )
+            resolved_peer_id = (peer_id or f"{prov}:{peer_account}").strip()
+            cleaned_note = (note or "").strip()
+            member = PeerGroupMember(
+                peer_id=resolved_peer_id,
+                provider=prov,
+                account=peer_account,
+                note=cleaned_note,
+            )
+            self.store.add_peer(member)
+            res = {"action": act, "peer": member.model_dump(mode="json")}
+            lines = [f"已添加 L2 标杆玩家：`{resolved_peer_id}`（{prov}）" + (f" — {cleaned_note}" if cleaned_note else "")]
+            if refresh_after_add:
+                refresh_md, refresh_res = await self._refresh_peers(target_peer_id=resolved_peer_id)
+                res["refresh"] = refresh_res
+                lines.append(refresh_md)
+            return "\n".join(lines), res
+
+        if act == "remove":
+            resolved_peer_id = (peer_id or "").strip()
+            if not resolved_peer_id and account and account.strip():
+                resolved_peer_id = f"{prov}:{account.strip()}"
+            if not resolved_peer_id:
+                raise ValueError("`remove` 需要提供 `peer_id`（或 `provider` + `account`）。")
+            removed = self.store.remove_peer(resolved_peer_id)
+            res = {"action": act, "peer_id": resolved_peer_id, "removed": removed}
+            msg = f"已移除标杆玩家：`{resolved_peer_id}`" if removed else f"未找到标杆玩家：`{resolved_peer_id}`"
+            return msg, res
+
+        if act == "refresh":
+            target = (peer_id or "").strip() or None
+            if target is None and account and account.strip():
+                target = f"{prov}:{account.strip()}"
+            return await self._refresh_peers(target_peer_id=target)
+
+        raise ValueError(
+            f"Unsupported manage_peer_group action {action!r}. Valid actions: list, add, remove, refresh."
+        )
+
+    # ------------------------------------------------------------------
+    # Tool 7: Manage Blacklist (Charts & DXRating Tags)
+    # ------------------------------------------------------------------
+
+    def manage_blacklist(
+        self,
+        *,
+        action: Literal["list", "block_chart", "unblock_chart", "block_tag", "unblock_tag"],
+        chart_uids: list[str] | None = None,
+        song_query: str | None = None,
+        difficulty: str | int | None = None,
+        tags: list[str] | None = None,
         account: str | None = None,
     ) -> tuple[str, dict[str, Any]]:
-        """Manage L2 peer group members, blacklists, and saved arcade push playlists."""
+        """List, block, or unblock charts and DXRating tags for an account."""
         act = action.strip().lower()
-        data = dict(payload or {})
         account_key = self._resolve_account_key(account)
+        prefs = self.store.get_user_prefs(account_key)
 
-        if act == "add_peer":
-            peer_account = str(data.get("account") or "").strip()
-            if not peer_account:
-                raise ValueError("`add_peer` requires payload.account (Diving-Fish username or LXNS friend_code).")
-            provider = str(data.get("provider") or "diving_fish").strip().lower()
-            if provider not in ("diving_fish", "lxns"):
-                raise ValueError(f"Unsupported peer provider {provider!r}. Use 'diving_fish' or 'lxns'.")
-            peer_id = str(data.get("peer_id") or f"{provider}:{peer_account}").strip()
-            note = str(data.get("note") or "").strip()
-            member = PeerGroupMember(peer_id=peer_id, provider=provider, account=peer_account, note=note)
-            self.store.add_peer(member)
-            res: dict[str, Any] = {"action": act, "peer": member.model_dump(mode="json")}
-            if data.get("refresh"):
-                _, refresh_res = await self._refresh_peers(target_peer_id=peer_id)
-                res["refresh"] = refresh_res
-            return _combine_md_and_json(f"已添加 L2 标杆玩家：`{peer_id}`（{provider}）", res), res
-
-        if act == "remove_peer":
-            peer_id = str(data.get("peer_id") or "").strip()
-            if not peer_id and data.get("account"):
-                provider = str(data.get("provider") or "diving_fish").strip().lower()
-                peer_id = f"{provider}:{str(data['account']).strip()}"
-            if not peer_id:
-                raise ValueError("`remove_peer` requires payload.peer_id (or provider + account).")
-            removed = self.store.remove_peer(peer_id)
-            res = {"action": act, "peer_id": peer_id, "removed": removed}
-            msg = f"已移除标杆玩家：`{peer_id}`" if removed else f"未找到标杆玩家：`{peer_id}`"
-            return _combine_md_and_json(msg, res), res
-
-        if act == "refresh_peers":
-            target_peer_id = str(data.get("peer_id") or "").strip() or None
-            md, res = await self._refresh_peers(target_peer_id=target_peer_id)
-            return _combine_md_and_json(md, res), res
+        if act == "list":
+            res: dict[str, Any] = {
+                "action": act,
+                "account_key": account_key,
+                "blocked_charts": list(prefs.blocked_charts),
+                "blocked_tags": list(prefs.blocked_tags),
+            }
+            charts_text = "、".join(f"`{uid}`" for uid in prefs.blocked_charts) if prefs.blocked_charts else "无"
+            tags_text = "、".join(f"`{tag}`" for tag in prefs.blocked_tags) if prefs.blocked_tags else "无"
+            md = "\n".join(
+                [
+                    f"### 黑名单概览 · `{account_key}`",
+                    f"- **拉黑谱面（`{len(prefs.blocked_charts)}`）**：{charts_text}",
+                    f"- **拉黑标签（`{len(prefs.blocked_tags)}`）**：{tags_text}",
+                ]
+            )
+            return md, res
 
         if act in ("block_chart", "unblock_chart"):
-            targets = _extract_str_list(data, "chart_uids", "charts", "chart_uid", "chart")
-            if not targets and data.get("song_query"):
-                level = parse_difficulty(data.get("difficulty"))
-                found = self.store.search_charts(str(data["song_query"]), level_index=level, limit=1)
+            targets = _normalize_str_list(chart_uids)
+            if song_query and song_query.strip():
+                level = parse_difficulty(difficulty)
+                found = self.store.search_charts(song_query.strip(), level_index=level, limit=1)
                 if not found:
-                    raise ValueError(f"未找到可操作的谱面：`{data['song_query']}`")
-                targets = [found[0].chart_uid]
+                    raise ValueError(f"未找到可操作的谱面：`{song_query}`")
+                if found[0].chart_uid not in targets:
+                    targets.append(found[0].chart_uid)
             if not targets:
-                raise ValueError(f"`{act}` requires payload.chart_uid / chart_uids / song_query.")
-            prefs = self.store.get_user_prefs(account_key)
+                raise ValueError(f"`{act}` 需要提供 `chart_uids` 或 `song_query`。")
             current = list(prefs.blocked_charts)
             if act == "block_chart":
-                for t in targets:
-                    if t not in current:
-                        current.append(t)
-                msg = f"已拉黑谱面：{', '.join(targets)}"
+                for uid in targets:
+                    if uid not in current:
+                        current.append(uid)
+                msg = f"已为 `{account_key}` 拉黑谱面：{', '.join(f'`{u}`' for u in targets)}"
             else:
                 target_set = set(targets)
                 current = [c for c in current if c not in target_set]
-                msg = f"已取消拉黑谱面：{', '.join(targets)}"
+                msg = f"已为 `{account_key}` 取消拉黑谱面：{', '.join(f'`{u}`' for u in targets)}"
             prefs = prefs.model_copy(update={"blocked_charts": current})
             self.store.save_user_prefs(prefs)
             res = {"action": act, "account_key": account_key, "blocked_charts": current}
-            return _combine_md_and_json(msg, res), res
+            return msg, res
 
         if act in ("block_tag", "unblock_tag"):
-            targets = _extract_str_list(data, "tags", "tag")
+            targets = _normalize_str_list(tags)
             if not targets:
-                raise ValueError(f"`{act}` requires payload.tag or payload.tags.")
-            prefs = self.store.get_user_prefs(account_key)
+                raise ValueError(f"`{act}` 需要提供非空的 `tags` 列表。")
             current = list(prefs.blocked_tags)
             if act == "block_tag":
-                for t in targets:
-                    if t not in current:
-                        current.append(t)
-                msg = f"已拉黑标签：{', '.join(targets)}"
+                for tag in targets:
+                    if tag not in current:
+                        current.append(tag)
+                msg = f"已为 `{account_key}` 拉黑标签：{', '.join(f'`{t}`' for t in targets)}"
             else:
                 target_set = set(targets)
                 current = [t for t in current if t not in target_set]
-                msg = f"已取消拉黑标签：{', '.join(targets)}"
+                msg = f"已为 `{account_key}` 取消拉黑标签：{', '.join(f'`{t}`' for t in targets)}"
             prefs = prefs.model_copy(update={"blocked_tags": current})
             self.store.save_user_prefs(prefs)
             res = {"action": act, "account_key": account_key, "blocked_tags": current}
-            return _combine_md_and_json(msg, res), res
+            return msg, res
 
-        if act == "save_playlist":
-            name = str(data.get("name") or "").strip()
-            chart_uids = _extract_str_list(data, "chart_uids", "charts")
-            if not name:
-                raise ValueError("`save_playlist` requires payload.name.")
-            playlist_id = str(data.get("id") or data.get("playlist_id") or uuid.uuid4().hex[:8]).strip()
-            raw_status = data.get("status")
-            status_map = (
-                {str(k): str(v) for k, v in raw_status.items()}
-                if isinstance(raw_status, dict)
-                else {uid: "todo" for uid in chart_uids}
-            )
+        raise ValueError(
+            f"Unsupported manage_blacklist action {action!r}. "
+            "Valid actions: list, block_chart, unblock_chart, block_tag, unblock_tag."
+        )
+
+    # ------------------------------------------------------------------
+    # Tool 8: Manage Playlists (Arcade Push Checklists)
+    # ------------------------------------------------------------------
+
+    def manage_playlists(
+        self,
+        *,
+        action: Literal["list", "save", "update_status", "delete"],
+        playlist_id: str | None = None,
+        name: str | None = None,
+        chart_uids: list[str] | None = None,
+        chart_uid: str | None = None,
+        status: str | None = None,
+        statuses: dict[str, str] | None = None,
+        account: str | None = None,
+    ) -> tuple[str, dict[str, Any]]:
+        """List, save, update completion status, or delete arcade push playlists."""
+        act = action.strip().lower()
+        account_key = self._resolve_account_key(account)
+
+        if act == "list":
+            playlists = self.store.list_playlists(account_key)
+            res: dict[str, Any] = {
+                "action": act,
+                "account_key": account_key,
+                "playlists": [pl.model_dump(mode="json") for pl in playlists],
+            }
+            if not playlists:
+                return f"### 机厅待推歌单 · `{account_key}`\n当前还没有保存任何歌单。", res
+            lines = [f"### 机厅待推歌单 · `{account_key}`（共 `{len(playlists)}` 个）"]
+            for pl in playlists:
+                done_cnt = sum(1 for v in pl.status.values() if v.lower() in ("done", "completed", "已打", "已完成"))
+                lines.append(
+                    f"- **{pl.name}**（ID `{pl.id}`）— 共 `{len(pl.chart_uids)}` 首，已完成 `{done_cnt}` 首"
+                )
+                if pl.chart_uids:
+                    detail = "、".join(
+                        f"`{uid}`({pl.status.get(uid, 'todo')})" for uid in pl.chart_uids
+                    )
+                    lines.append(f"  - {detail}")
+            return "\n".join(lines), res
+
+        if act == "save":
+            cleaned_name = (name or "").strip()
+            if not cleaned_name:
+                raise ValueError("`save` 需要提供歌单名称 `name`。")
+            uids = _normalize_str_list(chart_uids)
+            resolved_id = (playlist_id or "").strip() or uuid.uuid4().hex[:8]
+            status_map = {uid: "todo" for uid in uids}
+            if statuses:
+                for k, v in statuses.items():
+                    key = str(k).strip()
+                    if key:
+                        status_map[key] = str(v).strip()
+            elif chart_uid and status is not None:
+                status_map[chart_uid.strip()] = status.strip()
             playlist = Playlist(
-                id=playlist_id,
+                id=resolved_id,
                 account_key=account_key,
-                name=name,
-                chart_uids=chart_uids,
+                name=cleaned_name,
+                chart_uids=uids,
                 status=status_map,
                 created_at=datetime.now(timezone.utc),
             )
             self.store.save_playlist(playlist)
             res = {"action": act, "playlist": playlist.model_dump(mode="json")}
-            msg = f"已保存歌单 **{name}**（ID `{playlist_id}`，共 `{len(chart_uids)}` 首）"
-            return _combine_md_and_json(msg, res), res
+            msg = f"已保存歌单 **{cleaned_name}**（ID `{resolved_id}`，共 `{len(uids)}` 首）"
+            return msg, res
 
-        if act == "update_playlist_status":
-            playlist_id = str(data.get("playlist_id") or data.get("id") or "").strip()
-            if not playlist_id:
-                raise ValueError("`update_playlist_status` requires payload.playlist_id (or id).")
-            playlist = self.store.get_playlist(playlist_id)
+        if act == "update_status":
+            resolved_id = (playlist_id or "").strip()
+            if not resolved_id:
+                raise ValueError("`update_status` 需要提供 `playlist_id`。")
+            playlist = self.store.get_playlist(resolved_id)
             if playlist is None:
-                raise ValueError(f"未找到歌单 `{playlist_id}`。")
+                raise ValueError(f"未找到歌单 `{resolved_id}`。")
             updated_status = dict(playlist.status)
-            if isinstance(data.get("statuses"), dict):
-                for k, v in data["statuses"].items():
-                    updated_status[str(k)] = str(v)
-            elif data.get("chart_uid") and data.get("status") is not None:
-                updated_status[str(data["chart_uid"]).strip()] = str(data["status"]).strip()
+            if statuses:
+                for k, v in statuses.items():
+                    updated_status[str(k).strip()] = str(v).strip()
+            elif chart_uid and chart_uid.strip() and status is not None:
+                updated_status[chart_uid.strip()] = status.strip()
             else:
-                raise ValueError("`update_playlist_status` requires (chart_uid + status) or statuses dict.")
+                raise ValueError(
+                    "`update_status` 需要提供 (`chart_uid` + `status`) 或 `statuses` 字典。"
+                )
             updated = playlist.model_copy(update={"status": updated_status})
             self.store.save_playlist(updated)
             res = {"action": act, "playlist": updated.model_dump(mode="json")}
-            msg = f"已更新歌单 **{updated.name}**（ID `{playlist_id}`）的打卡状态。"
-            return _combine_md_and_json(msg, res), res
+            changed = (
+                f"`{chart_uid.strip()}` → `{status.strip()}`"
+                if chart_uid and chart_uid.strip() and status is not None and not statuses
+                else f"更新 `{len(statuses or {})}` 项"
+            )
+            msg = f"已更新歌单 **{updated.name}**（ID `{resolved_id}`）的打卡状态（{changed}）。"
+            return msg, res
 
-        if act == "delete_playlist":
-            playlist_id = str(data.get("playlist_id") or data.get("id") or "").strip()
-            if not playlist_id:
-                raise ValueError("`delete_playlist` requires payload.playlist_id (or id).")
-            deleted = self.store.delete_playlist(playlist_id)
-            res = {"action": act, "playlist_id": playlist_id, "deleted": deleted}
-            msg = f"已删除歌单 `{playlist_id}`。" if deleted else f"未找到歌单 `{playlist_id}`。"
-            return _combine_md_and_json(msg, res), res
-
-        if act == "list":
-            peers = self.store.list_peers()
-            prefs = self.store.get_user_prefs(account_key)
-            playlists = self.store.list_playlists(account_key)
-            res = {
-                "action": act,
-                "account_key": account_key,
-                "peers": [p.model_dump(mode="json") for p in peers],
-                "prefs": prefs.model_dump(mode="json"),
-                "playlists": [pl.model_dump(mode="json") for pl in playlists],
-            }
-            lines = [
-                f"### 偏好设置与歌单概览 · `{account_key}`",
-                f"- **L2 标杆玩家**：`{len(peers)}` 人"
-                + (f"（{', '.join(p.peer_id for p in peers)}）" if peers else ""),
-                f"- **黑名单谱面**：`{len(prefs.blocked_charts)}` 首 ｜ **黑名单标签**：`{len(prefs.blocked_tags)}` 个",
-                f"- **已保存歌单**：`{len(playlists)}` 个"
-                + (f"（{', '.join(f'{pl.name}[{pl.id}]' for pl in playlists)}）" if playlists else ""),
-            ]
-            return _combine_md_and_json("\n".join(lines), res), res
+        if act == "delete":
+            resolved_id = (playlist_id or "").strip()
+            if not resolved_id:
+                raise ValueError("`delete` 需要提供 `playlist_id`。")
+            deleted = self.store.delete_playlist(resolved_id)
+            res = {"action": act, "playlist_id": resolved_id, "deleted": deleted}
+            msg = f"已删除歌单 `{resolved_id}`。" if deleted else f"未找到歌单 `{resolved_id}`。"
+            return msg, res
 
         raise ValueError(
-            f"Unsupported manage_user_prefs action {action!r}. "
-            f"Valid actions: {', '.join(VALID_PREF_ACTIONS)}"
+            f"Unsupported manage_playlists action {action!r}. "
+            "Valid actions: list, save, update_status, delete."
         )
 
     async def _refresh_peers(
@@ -800,24 +874,20 @@ class RecommenderService:
         return "\n".join(lines), res
 
 
-def _extract_str_list(data: dict[str, Any], *keys: str) -> list[str]:
+def _normalize_str_list(items: Sequence[str] | None) -> list[str]:
     result: list[str] = []
     seen: set[str] = set()
-    for key in keys:
-        val = data.get(key)
-        if val is None:
-            continue
-        items = [val] if isinstance(val, str) else list(val) if isinstance(val, (list, tuple, set)) else []
-        for item in items:
-            text = str(item).strip()
-            if text and text not in seen:
-                seen.add(text)
-                result.append(text)
+    if not items:
+        return result
+    for item in items:
+        text = str(item).strip()
+        if text and text not in seen:
+            seen.add(text)
+            result.append(text)
     return result
 
 
 __all__ = [
     "RecommenderService",
-    "VALID_PREF_ACTIONS",
     "parse_difficulty",
 ]

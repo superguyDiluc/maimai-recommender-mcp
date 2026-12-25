@@ -1,10 +1,10 @@
-"""End-to-end tests for the FastMCP/MCPServer layer and RecommenderService."""
+"""End-to-end tests for the MCPServer layer (8 typed tools) and RecommenderService."""
 
 from __future__ import annotations
 
 import base64
 import json
-import re
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -12,9 +12,21 @@ import httpx
 import mcp.types as mt
 import pytest
 import respx
+from mcp.server.mcpserver.exceptions import ToolError
+from starlette.testclient import TestClient
 
+from maimai_recommender_mcp.adapters.arcade_qr import ArcadeDependencyError, ArcadeQrError
+from maimai_recommender_mcp.adapters.diving_fish import DivingFishError
+from maimai_recommender_mcp.adapters.dxrating import DXRatingError
+from maimai_recommender_mcp.adapters.lxns import LxnsError
 from maimai_recommender_mcp.config import Settings
-from maimai_recommender_mcp.server import create_server, mcp as default_mcp
+from maimai_recommender_mcp.server import (
+    CANONICAL_DXRATING_TAGS,
+    _to_tool_error,
+    create_http_app,
+    create_server,
+    mcp as default_mcp,
+)
 from maimai_recommender_mcp.service import RecommenderService, parse_difficulty
 
 EXPECTED_TOOLS = {
@@ -23,16 +35,34 @@ EXPECTED_TOOLS = {
     "recommend_by_ds_tiers",
     "explain_chart_fit",
     "sync_player_data",
-    "manage_user_prefs",
+    "manage_peer_group",
+    "manage_blacklist",
+    "manage_playlists",
 }
 
-_JSON_BLOCK_RE = re.compile(r"```json\s*(\{.*?\})\s*```", re.DOTALL)
-
-
-def _extract_json(text: str) -> dict[str, Any]:
-    match = _JSON_BLOCK_RE.search(text)
-    assert match is not None, f"Expected JSON block in tool output, got:\n{text[:400]}"
-    return json.loads(match.group(1))
+EXPECTED_TAGS = [
+    "错位",
+    "转圈",
+    "绝赞段",
+    "扫键",
+    "散打",
+    "交互",
+    "反手",
+    "一笔画",
+    "水",
+    "诈称谱",
+    "星星谱",
+    "键盘谱",
+    "底力谱",
+    "跳拍",
+    "纵连",
+    "爆发",
+    "拆弹",
+    "体力谱",
+    "高物量",
+    "定拍",
+    "大位移",
+]
 
 
 def _build_fixture_songs() -> list[dict[str, Any]]:
@@ -133,7 +163,6 @@ def _build_fixture_songs() -> list[dict[str, Any]]:
 
 def _build_fixture_stats() -> dict[str, Any]:
     def _entry(fit_diff: float, avg: float, std: float, cnt: int, sss: float, sssp: float) -> dict[str, Any]:
-        # dist has 14 buckets: 0..11 non-SSS, 12=SSS, 13=SSS+
         sss_n = round(cnt * sss)
         sssp_n = round(cnt * sssp)
         other_n = max(0, cnt - sss_n - sssp_n)
@@ -212,11 +241,108 @@ def _mock_player_b50(username: str, *, sd: list[dict[str, Any]], dx: list[dict[s
     }
 
 
+def _assert_markdown_only(result: Any) -> str:
+    """Ensure tool responses never leak JSON fences or duplicate structuredContent."""
+    assert not result.is_error
+    assert result.structured_content is None
+    assert len(result.content) >= 1
+    assert isinstance(result.content[0], mt.TextContent)
+    text = result.content[0].text
+    assert "```json" not in text
+    return text
+
+
+def _find_numeric_bounds(prop_schema: dict[str, Any]) -> tuple[float | int | None, float | int | None]:
+    """Extract (minimum, maximum) from either a direct schema or Pydantic's anyOf nullable wrapper."""
+    if "minimum" in prop_schema or "maximum" in prop_schema:
+        return prop_schema.get("minimum"), prop_schema.get("maximum")
+    for branch in prop_schema.get("anyOf", ()):
+        if "minimum" in branch or "maximum" in branch:
+            return branch.get("minimum"), branch.get("maximum")
+    return None, None
+
+
 @pytest.mark.asyncio
-async def test_server_imports_and_registers_exact_six_tools() -> None:
+async def test_server_registers_eight_tools_with_schemas_and_annotations() -> None:
     tools = await default_mcp.list_tools()
-    tool_names = {t.name for t in tools}
-    assert tool_names == EXPECTED_TOOLS
+    by_name = {t.name: t for t in tools}
+    assert set(by_name.keys()) == EXPECTED_TOOLS
+    assert len(EXPECTED_TAGS) == 21
+
+    # No output_schema on any tool (structured_output=False everywhere).
+    for name, tool in by_name.items():
+        assert tool.output_schema is None, f"{name} should disable structured_output"
+        assert tool.annotations is not None, f"{name} should declare ToolAnnotations"
+        props = tool.input_schema.get("properties", {})
+        for param_name, prop_schema in props.items():
+            assert prop_schema.get("description"), f"{name}.{param_name} missing description"
+
+    # Verify exact ToolAnnotations per tool.
+    for ro_name in ("get_player_talent_tree", "get_peer_b50_reference", "recommend_by_ds_tiers", "explain_chart_fit"):
+        ann = by_name[ro_name].annotations
+        assert ann is not None
+        assert (ann.read_only_hint, ann.destructive_hint, ann.idempotent_hint, ann.open_world_hint) == (
+            True,
+            False,
+            True,
+            False,
+        )
+
+    for sync_name in ("sync_player_data", "manage_peer_group"):
+        ann = by_name[sync_name].annotations
+        assert ann is not None
+        assert (ann.read_only_hint, ann.destructive_hint, ann.idempotent_hint, ann.open_world_hint) == (
+            False,
+            False,
+            True,
+            True,
+        )
+
+    bl_ann = by_name["manage_blacklist"].annotations
+    assert bl_ann is not None
+    assert (bl_ann.read_only_hint, bl_ann.destructive_hint, bl_ann.idempotent_hint, bl_ann.open_world_hint) == (
+        False,
+        False,
+        True,
+        False,
+    )
+
+    pl_ann = by_name["manage_playlists"].annotations
+    assert pl_ann is not None
+    assert (pl_ann.read_only_hint, pl_ann.destructive_hint, pl_ann.idempotent_hint, pl_ann.open_world_hint) == (
+        False,
+        True,
+        False,
+        False,
+    )
+
+    # Verify numeric bounds.
+    assert _find_numeric_bounds(by_name["get_peer_b50_reference"].input_schema["properties"]["top_n"]) == (1, 50)
+    rec_props = by_name["recommend_by_ds_tiers"].input_schema["properties"]
+    assert _find_numeric_bounds(rec_props["per_tier_limit"]) == (1, 20)
+    assert _find_numeric_bounds(rec_props["recall_size"]) == (1, 50)
+    assert _find_numeric_bounds(rec_props["min_gain"]) == (0, 100)
+    assert _find_numeric_bounds(rec_props["target_rating"]) == (1000, 17000)
+    assert _find_numeric_bounds(rec_props["ds_min"]) == (1.0, 15.0)
+    assert _find_numeric_bounds(rec_props["ds_max"]) == (1.0, 15.0)
+
+    # Verify canonical 21 DXRating tags appear in all tag-filtering parameter descriptions.
+    for tool_name, param_name in (
+        ("recommend_by_ds_tiers", "include_tags"),
+        ("recommend_by_ds_tiers", "exclude_tags"),
+        ("manage_blacklist", "tags"),
+    ):
+        desc = by_name[tool_name].input_schema["properties"][param_name]["description"]
+        for tag in EXPECTED_TAGS:
+            assert tag in desc, f"Missing canonical tag {tag!r} in {tool_name}.{param_name}"
+    assert len(CANONICAL_DXRATING_TAGS.split("、")) == 21
+
+    # Verify format hints on key string parameters.
+    assert "14000-14500" in by_name["get_peer_b50_reference"].input_schema["properties"]["target_rating_bucket"]["description"]
+    assert "SGWCMAID" in by_name["sync_player_data"].input_schema["properties"]["qr_payload"]["description"]
+    for diff_tool in ("explain_chart_fit", "manage_blacklist"):
+        diff_desc = by_name[diff_tool].input_schema["properties"]["difficulty"]["description"]
+        assert "0-4" in diff_desc and "master" in diff_desc and "紫" in diff_desc
 
 
 def test_parse_difficulty_variants() -> None:
@@ -231,8 +357,26 @@ def test_parse_difficulty_variants() -> None:
         parse_difficulty("invalid")
 
 
+def test_to_tool_error_mappings() -> None:
+    cases = [
+        (ValueError("bad input"), "bad input"),
+        (ArcadeDependencyError("no maimai-py"), "uv sync --extra qr"),
+        (ArcadeQrError("expired"), "SGWCMAID"),
+        (DivingFishError("403 forbidden"), "DIVING_FISH_IMPORT_TOKEN"),
+        (DXRatingError("502 bad gateway"), "DXRating"),
+        (LxnsError("unauthorized"), "LXNS_API_TOKEN"),
+        (httpx.TimeoutException("timed out"), "超时"),
+        (httpx.ConnectError("dns fail"), "网络错误"),
+        (OSError("permission denied"), "DATA_DIR"),
+    ]
+    for exc, expected_substr in cases:
+        err = _to_tool_error(exc)
+        assert isinstance(err, ToolError)
+        assert expected_substr in str(err)
+
+
 @pytest.mark.asyncio
-async def test_end_to_end_all_six_tools(tmp_path: Path) -> None:
+async def test_end_to_end_all_eight_tools(tmp_path: Path) -> None:
     settings = Settings(
         data_dir=tmp_path / "data",
         diving_fish_username="alice",
@@ -288,221 +432,372 @@ async def test_end_to_end_all_six_tools(tmp_path: Path) -> None:
             service = RecommenderService(settings=settings, http_client=client)
             server = create_server(service=service)
             try:
-                # 1. Verify exact tool registration on injected server too
                 assert {t.name for t in await server.list_tools()} == EXPECTED_TOOLS
 
-                # 2. sync_player_data (default owner -> uses Import-Token full records)
-                sync_res = await server.call_tool("sync_player_data", {"force_refresh_catalog": True})
-                assert not sync_res.is_error
-                sync_data = _extract_json(sync_res.content[0].text)
-                assert sync_data["account_key"] == "diving_fish:alice"
-                assert sync_data["scores_saved"] == 5
-                assert sync_data["is_full_records"] is True
-                assert sync_data["catalog"]["tags_matched_charts"] >= 4
+                # 1. sync_player_data (default owner -> Import-Token full records)
+                sync_md = _assert_markdown_only(
+                    await server.call_tool("sync_player_data", {"force_refresh_catalog": True})
+                )
+                assert "diving_fish:alice" in sync_md
+                assert "全量历史记录" in sync_md
+                assert "5" in sync_md
                 assert records_route.call_count == 1
 
                 # Syncing a DIFFERENT user must NOT send alice's Import-Token
-                other_sync = await server.call_tool(
-                    "sync_player_data",
-                    {"provider": "diving_fish", "account": "bob"},
+                other_md = _assert_markdown_only(
+                    await server.call_tool("sync_player_data", {"provider": "diving_fish", "account": "bob"})
                 )
-                assert not other_sync.is_error
+                assert "diving_fish:bob" in other_md
                 assert records_route.call_count == 1
                 assert query_route.call_count == 1
 
-                # 3. get_player_talent_tree WITH PNG radar ImageContent
+                # 2. get_player_talent_tree WITH PNG radar ImageContent
                 talent_res = await server.call_tool(
                     "get_player_talent_tree",
                     {"account": "alice", "render_chart": True},
                 )
-                assert not talent_res.is_error
+                talent_md = _assert_markdown_only(talent_res)
+                assert "个人天赋树" in talent_md
                 assert len(talent_res.content) == 2
-                assert isinstance(talent_res.content[0], mt.TextContent)
                 assert isinstance(talent_res.content[1], mt.ImageContent)
                 assert talent_res.content[1].mime_type == "image/png"
-                png_bytes = base64.b64decode(talent_res.content[1].data)
-                assert png_bytes.startswith(b"\x89PNG\r\n\x1a\n")
-                talent_data = _extract_json(talent_res.content[0].text)
-                assert len(talent_data["dimensions"]) == 6
-                assert "radar_svg" not in talent_data
+                assert base64.b64decode(talent_res.content[1].data).startswith(b"\x89PNG\r\n\x1a\n")
 
-                # render_chart=False omits ImageContent
                 talent_no_img = await server.call_tool(
                     "get_player_talent_tree",
                     {"account": "alice", "render_chart": False},
                 )
+                _assert_markdown_only(talent_no_img)
                 assert len(talent_no_img.content) == 1
 
-                # 4. get_peer_b50_reference — L1 fallback before adding peers (15000-15500 matches ds 13.6-13.8)
-                peer_l1 = await server.call_tool(
-                    "get_peer_b50_reference",
-                    {"target_rating_bucket": "15000-15500", "pool": "all", "top_n": 5, "account": "alice"},
+                # 3. get_peer_b50_reference — L1 fallback before adding peers
+                peer_l1_md = _assert_markdown_only(
+                    await server.call_tool(
+                        "get_peer_b50_reference",
+                        {"target_rating_bucket": "15000-15500", "pool": "all", "top_n": 5, "account": "alice"},
+                    )
                 )
-                assert not peer_l1.is_error
-                peer_l1_data = _extract_json(peer_l1.content[0].text)
-                assert "L1_global_fallback" in peer_l1_data["source_layers_used"]
+                assert "L1_global_fallback" in peer_l1_md
+                assert ":dx:3" in peer_l1_md or ":sd:3" in peer_l1_md
 
-                # 5. manage_user_prefs: add_peer + refresh_peers (with 1 valid, 1 hidden)
+                # 4. manage_peer_group: add, refresh, list
+                add_bob_md = _assert_markdown_only(
+                    await server.call_tool(
+                        "manage_peer_group",
+                        {"action": "add", "provider": "diving_fish", "account": "bob", "note": "friend"},
+                    )
+                )
+                assert "diving_fish:bob" in add_bob_md
                 await server.call_tool(
-                    "manage_user_prefs",
-                    {"action": "add_peer", "payload": {"provider": "diving_fish", "account": "bob", "note": "friend"}},
+                    "manage_peer_group",
+                    {"action": "add", "provider": "diving_fish", "account": "hidden_user"},
                 )
-                await server.call_tool(
-                    "manage_user_prefs",
-                    {"action": "add_peer", "payload": {"provider": "diving_fish", "account": "hidden_user"}},
+                refresh_md = _assert_markdown_only(
+                    await server.call_tool("manage_peer_group", {"action": "refresh"})
                 )
-                refresh_res = await server.call_tool(
-                    "manage_user_prefs",
-                    {"action": "refresh_peers"},
-                )
-                assert not refresh_res.is_error
-                refresh_data = _extract_json(refresh_res.content[0].text)
-                assert len(refresh_data["refreshed"]) == 1
-                assert refresh_data["refreshed"][0]["peer_id"] == "diving_fish:bob"
-                assert len(refresh_data["errors"]) == 1
+                assert "成功 **`1`** / 共 `2` 人" in refresh_md
+                assert "diving_fish:bob" in refresh_md
+                assert "diving_fish:hidden_user" in refresh_md
 
-                # Peer B50 reference now uses L2 peer group (bucket matched to bob's saved rating)
-                bob_rating = refresh_data["refreshed"][0]["last_rating"]
-                bucket_low = (bob_rating // 500) * 500
-                peer_l2 = await server.call_tool(
-                    "get_peer_b50_reference",
-                    {
-                        "target_rating_bucket": f"{bucket_low}-{bucket_low + 500}",
-                        "pool": "all",
-                        "top_n": 5,
-                        "account": "alice",
-                    },
+                bob_peer = next(p for p in service.store.list_peers() if p.peer_id == "diving_fish:bob")
+                assert bob_peer.last_rating is not None
+                bucket_low = (bob_peer.last_rating // 500) * 500
+                peer_l2_md = _assert_markdown_only(
+                    await server.call_tool(
+                        "get_peer_b50_reference",
+                        {
+                            "target_rating_bucket": f"{bucket_low}-{bucket_low + 500}",
+                            "pool": "all",
+                            "top_n": 5,
+                            "account": "alice",
+                        },
+                    )
                 )
-                assert not peer_l2.is_error
-                peer_l2_data = _extract_json(peer_l2.content[0].text)
-                assert "L2_peer_groups" in peer_l2_data["source_layers_used"]
-                assert peer_l2_data["peer_group_count"] == 1
-                b15_uids = {e["chart_uid"] for e in peer_l2_data["b15_entries"]}
-                assert "10104:dx:3" in b15_uids
+                assert "L2_peer_groups" in peer_l2_md
+                assert "10104:dx:3" in peer_l2_md
 
-                # 6. recommend_by_ds_tiers — auto & custom modes
-                auto_rec = await server.call_tool(
-                    "recommend_by_ds_tiers",
-                    {"strategy": "auto", "target_rating": 15000, "aggression": "balanced", "account": "alice"},
+                # 5. recommend_by_ds_tiers — auto & custom modes (chart_uid in markdown)
+                auto_md = _assert_markdown_only(
+                    await server.call_tool(
+                        "recommend_by_ds_tiers",
+                        {"strategy": "auto", "target_rating": 15000, "aggression": "balanced", "account": "alice"},
+                    )
                 )
-                assert not auto_rec.is_error
-                auto_data = _extract_json(auto_rec.content[0].text)
-                assert auto_data["strategy"] == "auto"
-                assert auto_data["goal_rating"] == 15000
-                assert auto_data["ds_min"] <= auto_data["ds_max"]
+                assert "当前 Rating" in auto_md
 
-                custom_rec = await server.call_tool(
-                    "recommend_by_ds_tiers",
-                    {
-                        "strategy": "custom",
-                        "ds_min": 13.6,
-                        "ds_max": 13.8,
-                        "pool": "b15",
-                        "per_tier_limit": 3,
-                        "account": "alice",
-                    },
+                custom_md = _assert_markdown_only(
+                    await server.call_tool(
+                        "recommend_by_ds_tiers",
+                        {
+                            "strategy": "custom",
+                            "ds_min": 13.6,
+                            "ds_max": 13.8,
+                            "pool": "b15",
+                            "per_tier_limit": 3,
+                            "account": "alice",
+                        },
+                    )
                 )
-                assert not custom_rec.is_error
-                custom_data = _extract_json(custom_rec.content[0].text)
-                assert custom_data["strategy"] == "custom"
-                assert custom_data["total_recommendations"] >= 1
-                rec_uids = {
-                    rec["chart_uid"]
-                    for tier in custom_data["tiers"]
-                    for rec in tier["recommendations"]
-                }
-                assert "10104:dx:3" in rec_uids
+                assert "10104:dx:3" in custom_md
 
-                # Block chart via manage_user_prefs and confirm recommender excludes it
-                await server.call_tool(
-                    "manage_user_prefs",
-                    {"action": "block_chart", "payload": {"chart_uid": "10104:dx:3"}, "account": "alice"},
+                # 6. manage_blacklist — block chart & verify recommender excludes it
+                bl_add_md = _assert_markdown_only(
+                    await server.call_tool(
+                        "manage_blacklist",
+                        {"action": "block_chart", "chart_uids": ["10104:dx:3"], "account": "alice"},
+                    )
                 )
-                blocked_rec = await server.call_tool(
-                    "recommend_by_ds_tiers",
-                    {"strategy": "custom", "ds_min": 13.6, "ds_max": 13.8, "pool": "b15", "account": "alice"},
+                assert "10104:dx:3" in bl_add_md
+                blocked_md = _assert_markdown_only(
+                    await server.call_tool(
+                        "recommend_by_ds_tiers",
+                        {"strategy": "custom", "ds_min": 13.6, "ds_max": 13.8, "pool": "b15", "account": "alice"},
+                    )
                 )
-                blocked_data = _extract_json(blocked_rec.content[0].text)
-                blocked_uids = {
-                    rec["chart_uid"]
-                    for tier in blocked_data["tiers"]
-                    for rec in tier["recommendations"]
-                }
-                assert "10104:dx:3" not in blocked_uids
+                assert "10104:dx:3" not in blocked_md
+
+                # Also test block_tag / unblock_tag / unblock_chart / list
+                _assert_markdown_only(
+                    await server.call_tool("manage_blacklist", {"action": "block_tag", "tags": ["耐力"], "account": "alice"})
+                )
+                bl_list_md = _assert_markdown_only(
+                    await server.call_tool("manage_blacklist", {"action": "list", "account": "alice"})
+                )
+                assert "10104:dx:3" in bl_list_md and "耐力" in bl_list_md
+
+                _assert_markdown_only(
+                    await server.call_tool("manage_blacklist", {"action": "unblock_tag", "tags": ["耐力"], "account": "alice"})
+                )
+                _assert_markdown_only(
+                    await server.call_tool("manage_blacklist", {"action": "unblock_chart", "chart_uids": ["10104:dx:3"], "account": "alice"})
+                )
+                bl_empty_md = _assert_markdown_only(
+                    await server.call_tool("manage_blacklist", {"action": "list", "account": "alice"})
+                )
+                assert "`0`" in bl_empty_md
 
                 # 7. explain_chart_fit using DXRating alias + string difficulty
-                fit_res = await server.call_tool(
-                    "explain_chart_fit",
-                    {"song_query": "星光滑键", "difficulty": "master", "account": "alice"},
+                fit_md = _assert_markdown_only(
+                    await server.call_tool(
+                        "explain_chart_fit",
+                        {"song_query": "星光滑键", "difficulty": "master", "account": "alice"},
+                    )
                 )
-                assert not fit_res.is_error
-                fit_data = _extract_json(fit_res.content[0].text)
-                assert fit_data["chart"]["chart_uid"] == "100:sd:3"
-                assert fit_data["ds"] == 13.7
-                assert fit_data["fit_diff"] == 13.45
-                assert "星星" in fit_data["chart"]["tags"]
-                assert fit_data["current_achievement"] == 100.55
+                assert "100:sd:3" in fit_md
+                assert "13.7" in fit_md and "13.45" in fit_md
+                assert "星星" in fit_md and "100.55" in fit_md
 
-                # Unplayed chart exposes exact official SS+/SSS/SSS+ gains
-                fit_unplayed = await server.call_tool(
-                    "explain_chart_fit",
-                    {"song_query": "Newcomer Jump", "difficulty": "mas", "account": "alice"},
+                fit_unplayed_md = _assert_markdown_only(
+                    await server.call_tool(
+                        "explain_chart_fit",
+                        {"song_query": "Newcomer Jump", "difficulty": "mas", "account": "alice"},
+                    )
                 )
-                fit_unplayed_data = _extract_json(fit_unplayed.content[0].text)
-                assert fit_unplayed_data["current_achievement"] is None
-                assert len(fit_unplayed_data["target_gains"]) >= 1
+                assert "10104:dx:3" in fit_unplayed_md
+                assert "未游玩" in fit_unplayed_md
 
-                # 8. manage_user_prefs: playlists, tags, remove_peer, list
-                await server.call_tool(
-                    "manage_user_prefs",
-                    {"action": "block_tag", "payload": {"tag": "耐力"}, "account": "alice"},
+                # 8. manage_playlists: save, update_status, list, delete
+                save_md = _assert_markdown_only(
+                    await server.call_tool(
+                        "manage_playlists",
+                        {
+                            "action": "save",
+                            "playlist_id": "pl1",
+                            "name": "Friday Push",
+                            "chart_uids": ["10103:dx:3", "10104:dx:3"],
+                            "account": "alice",
+                        },
+                    )
                 )
-                await server.call_tool(
-                    "manage_user_prefs",
-                    {"action": "unblock_tag", "payload": {"tag": "耐力"}, "account": "alice"},
-                )
-                await server.call_tool(
-                    "manage_user_prefs",
-                    {"action": "unblock_chart", "payload": {"chart_uid": "10104:dx:3"}, "account": "alice"},
-                )
-                save_pl = await server.call_tool(
-                    "manage_user_prefs",
-                    {
-                        "action": "save_playlist",
-                        "payload": {"id": "pl1", "name": "Friday Push", "chart_uids": ["10103:dx:3", "10104:dx:3"]},
-                        "account": "alice",
-                    },
-                )
-                assert _extract_json(save_pl.content[0].text)["playlist"]["id"] == "pl1"
+                assert "Friday Push" in save_md and "pl1" in save_md
 
-                upd_pl = await server.call_tool(
-                    "manage_user_prefs",
-                    {
-                        "action": "update_playlist_status",
-                        "payload": {"playlist_id": "pl1", "chart_uid": "10104:dx:3", "status": "done"},
-                        "account": "alice",
-                    },
+                upd_md = _assert_markdown_only(
+                    await server.call_tool(
+                        "manage_playlists",
+                        {
+                            "action": "update_status",
+                            "playlist_id": "pl1",
+                            "chart_uid": "10104:dx:3",
+                            "status": "done",
+                            "account": "alice",
+                        },
+                    )
                 )
-                assert _extract_json(upd_pl.content[0].text)["playlist"]["status"]["10104:dx:3"] == "done"
+                assert "10104:dx:3" in upd_md and "done" in upd_md
 
-                list_res = await server.call_tool("manage_user_prefs", {"action": "list", "account": "alice"})
-                list_data = _extract_json(list_res.content[0].text)
-                assert len(list_data["peers"]) == 2
-                assert list_data["prefs"]["blocked_charts"] == []
-                assert len(list_data["playlists"]) == 1
+                pl_list_md = _assert_markdown_only(
+                    await server.call_tool("manage_playlists", {"action": "list", "account": "alice"})
+                )
+                assert "Friday Push" in pl_list_md and "已完成 `1` 首" in pl_list_md
 
-                await server.call_tool(
-                    "manage_user_prefs",
-                    {"action": "delete_playlist", "payload": {"playlist_id": "pl1"}, "account": "alice"},
+                del_md = _assert_markdown_only(
+                    await server.call_tool("manage_playlists", {"action": "delete", "playlist_id": "pl1", "account": "alice"})
                 )
-                await server.call_tool(
-                    "manage_user_prefs",
-                    {"action": "remove_peer", "payload": {"peer_id": "diving_fish:hidden_user"}},
+                assert "pl1" in del_md
+
+                # Remove peer & verify final peer list
+                _assert_markdown_only(
+                    await server.call_tool("manage_peer_group", {"action": "remove", "peer_id": "diving_fish:hidden_user"})
                 )
-                final_list = _extract_json(
-                    (await server.call_tool("manage_user_prefs", {"action": "list", "account": "alice"})).content[0].text
+                peers_final_md = _assert_markdown_only(
+                    await server.call_tool("manage_peer_group", {"action": "list"})
                 )
-                assert len(final_list["peers"]) == 1
-                assert final_list["playlists"] == []
+                assert "diving_fish:bob" in peers_final_md
+                assert "diving_fish:hidden_user" not in peers_final_md
+
+                # 9. Verify adapter/domain failure during tool call surfaces as actionable ToolError
+                with pytest.raises(ToolError, match="custom"):
+                    await server.call_tool(
+                        "recommend_by_ds_tiers",
+                        {"strategy": "custom", "account": "alice"},
+                    )
+                with pytest.raises(ToolError, match="account"):
+                    await server.call_tool("manage_peer_group", {"action": "add"})
+                with pytest.raises(ToolError, match="chart_uids"):
+                    await server.call_tool("manage_blacklist", {"action": "block_chart", "account": "alice"})
+                with pytest.raises(ToolError, match="playlist_id"):
+                    await server.call_tool("manage_playlists", {"action": "delete", "account": "alice"})
             finally:
                 service.close()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_manages_and_closes_owned_resources(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path / "lifespan_data")
+    server = create_server(settings=settings)
+    lifespan_cm = server._lowlevel_server.lifespan(server._lowlevel_server)
+
+    async with lifespan_cm as app_ctx:
+        assert app_ctx.owns_resources is True
+        assert app_ctx.http_client is not None
+        assert app_ctx.http_client.is_closed is False
+        # Service shares the lifespan-owned http_client across adapters.
+        assert app_ctx.service.diving_fish._client is app_ctx.http_client
+        assert app_ctx.service.dxrating._client is app_ctx.http_client
+        assert app_ctx.service.lxns._client is app_ctx.http_client
+        managed_client = app_ctx.http_client
+        managed_store = app_ctx.service.store
+
+    assert managed_client.is_closed is True
+    # Confirm SQLite connection was closed on shutdown.
+    with pytest.raises(Exception):
+        managed_store.list_accounts()
+
+
+@pytest.mark.asyncio
+async def test_lifespan_does_not_close_injected_service(tmp_path: Path) -> None:
+    settings = Settings(data_dir=tmp_path / "injected_data")
+    service = RecommenderService(settings=settings)
+    try:
+        server = create_server(service=service)
+        async with server._lowlevel_server.lifespan(server._lowlevel_server) as app_ctx:
+            assert app_ctx.owns_resources is False
+            assert app_ctx.service is service
+        # Caller's injected store must remain usable.
+        assert service.store.list_accounts() == []
+    finally:
+        service.close()
+
+
+@pytest.mark.asyncio
+async def test_streamable_http_tool_error_conversion(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path / "err_data",
+        diving_fish_username="alice",
+        default_provider="diving_fish",
+    )
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as mock:
+        mock.get("https://www.diving-fish.com/api/maimaidxprober/music_data").mock(
+            return_value=httpx.Response(503, json={"message": "service unavailable"})
+        )
+        server = create_server(settings=settings)
+        async with server._lowlevel_server.lifespan(server._lowlevel_server):
+            with pytest.raises(ToolError, match="503"):
+                await server.call_tool("sync_player_data", {"force_refresh_catalog": True})
+
+
+def test_streamable_http_bearer_auth_and_warnings(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+    secret = "super-secret-mcp-token"
+    auth_settings = Settings(
+        data_dir=tmp_path / "http_auth",
+        mcp_transport="streamable-http",
+        mcp_host="127.0.0.1",
+        mcp_port=8765,
+        mcp_auth_token=secret,
+    )
+    server = create_server(settings=auth_settings)
+    app = create_http_app(server, settings=auth_settings)
+
+    init_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "pytest", "version": "1.0"},
+        },
+    }
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+
+    with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+        # Missing token -> 401
+        r_missing = client.post("/mcp", json=init_payload, headers=headers)
+        assert r_missing.status_code == 401
+        assert r_missing.headers.get("www-authenticate") == "Bearer"
+
+        # Wrong token -> 401
+        r_wrong = client.post(
+            "/mcp",
+            json=init_payload,
+            headers={**headers, "Authorization": "Bearer wrong-token"},
+        )
+        assert r_wrong.status_code == 401
+
+        # Non-Bearer scheme -> 401
+        r_basic = client.post(
+            "/mcp",
+            json=init_payload,
+            headers={**headers, "Authorization": f"Basic {secret}"},
+        )
+        assert r_basic.status_code == 401
+
+        # Valid Bearer token -> allowed into MCP app (200)
+        r_ok = client.post(
+            "/mcp",
+            json=init_payload,
+            headers={**headers, "Authorization": f"Bearer {secret}"},
+        )
+        assert r_ok.status_code == 200
+        assert "maimai-recommender-mcp" in r_ok.text
+
+    # Non-loopback host without MCP_AUTH_TOKEN logs a warning
+    warn_settings = Settings(
+        data_dir=tmp_path / "http_warn",
+        mcp_transport="streamable-http",
+        mcp_host="0.0.0.0",
+        mcp_port=8765,
+        mcp_auth_token=None,
+    )
+    with caplog.at_level(logging.WARNING):
+        create_http_app(create_server(settings=warn_settings), settings=warn_settings)
+    assert any("MCP_AUTH_TOKEN" in rec.message for rec in caplog.records)
+
+    # Loopback host without MCP_AUTH_TOKEN stays zero-config (no warning, passes straight through)
+    caplog.clear()
+    local_settings = Settings(
+        data_dir=tmp_path / "http_local",
+        mcp_transport="streamable-http",
+        mcp_host="127.0.0.1",
+        mcp_port=8765,
+        mcp_auth_token=None,
+    )
+    local_app = create_http_app(create_server(settings=local_settings), settings=local_settings)
+    with caplog.at_level(logging.WARNING):
+        with TestClient(local_app, base_url="http://127.0.0.1:8765") as client:
+            r_local = client.post("/mcp", json=init_payload, headers=headers)
+            assert r_local.status_code == 200
+    assert not any("MCP_AUTH_TOKEN" in rec.message for rec in caplog.records)

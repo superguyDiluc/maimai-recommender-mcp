@@ -35,6 +35,7 @@ class Settings(BaseSettings):
     mcp_transport: Literal["stdio", "streamable-http"] = "stdio"
     mcp_host: str = "127.0.0.1"
     mcp_port: int = Field(default=8765, ge=1, le=65535)
+    mcp_auth_token: str | None = None
 
     data_dir: Path = Field(default_factory=_default_data_dir)
 
@@ -43,6 +44,7 @@ class Settings(BaseSettings):
         "diving_fish_import_token",
         "lxns_friend_code",
         "lxns_api_token",
+        "mcp_auth_token",
         mode="before",
     )
     @classmethod

@@ -500,7 +500,7 @@ def format_tier_report_markdown(report: TierRecommendationReport) -> str:
             weak_str = f" ｜ 短板：`{'/'.join(rec.matched_weaknesses)}`" if rec.matched_weaknesses else ""
 
             lines.append(
-                f"{idx}. **{rec.title} [{short_diff} {rec.chart_type.upper()} / {pool_tag}]** — "
+                f"{idx}. **{rec.title} [{short_diff} {rec.chart_type.upper()} / {pool_tag}]** `{rec.chart_uid}` — "
                 f"{status} ｜ `ds {rec.ds:.1f} / 拟合 {fit_str} / 体感 {rec.personal_diff:.2f}`"
                 f"{sssp_str}{peer_str}{strength_str}{weak_str}"
             )

@@ -1,50 +1,274 @@
-"""MCPServer entrypoint for `maimai-recommender-mcp` (6 high-cohesion tools).
+"""MCPServer entrypoint for `maimai-recommender-mcp` (8 strongly-typed tools).
 
 Uses `mcp.server.mcpserver.MCPServer` from the `mcp>=2.0` SDK (which replaced
 v1's `FastMCP` class). Supports both `stdio` (default) and `streamable-http`
-transports via `MCP_TRANSPORT` / `MCP_HOST` / `MCP_PORT`.
+transports via `MCP_TRANSPORT` / `MCP_HOST` / `MCP_PORT` / `MCP_AUTH_TOKEN`.
 """
 
 from __future__ import annotations
 
 import base64
-from typing import Any, Literal
+import hmac
+import ipaddress
+import json
+import logging
+from collections.abc import AsyncIterator, Callable
+from contextlib import asynccontextmanager
+from dataclasses import dataclass
+from typing import Annotated, Any, Literal
 
+import httpx
 import mcp.types as mt
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ToolAnnotations
+from pydantic import Field
 
+from maimai_recommender_mcp.adapters.arcade_qr import ArcadeDependencyError, ArcadeQrError
+from maimai_recommender_mcp.adapters.diving_fish import DivingFishError
+from maimai_recommender_mcp.adapters.dxrating import DXRatingError
+from maimai_recommender_mcp.adapters.lxns import LxnsError
 from maimai_recommender_mcp.config import Settings, get_settings
 from maimai_recommender_mcp.service import RecommenderService
+
+logger = logging.getLogger(__name__)
+
+CANONICAL_DXRATING_TAGS = (
+    "错位、转圈、绝赞段、扫键、散打、交互、反手、一笔画、水、诈称谱、"
+    "星星谱、键盘谱、底力谱、跳拍、纵连、爆发、拆弹、体力谱、高物量、定拍、大位移"
+)
 
 SERVER_INSTRUCTIONS = (
     "maimai DX recommendation & analytics extension MCP server. "
     "Use `sync_player_data` first when local catalog or player scores are missing. "
-    "Official `ds` is strictly used for real Rating math; `personal_diff` is strictly for ranking."
+    "Official `ds` is strictly used for real Rating math; `personal_diff` is strictly for ranking. "
+    "Chart entries include `chart_uid` (e.g. `11877:dx:3`) which can be passed directly to "
+    "`manage_blacklist` and `manage_playlists`."
 )
+
+_READ_ONLY_LOCAL = ToolAnnotations(
+    read_only_hint=True,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+_SYNC_EXTERNAL = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=True,
+)
+_MUTATE_LOCAL = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=False,
+    idempotent_hint=True,
+    open_world_hint=False,
+)
+_MUTATE_PLAYLISTS = ToolAnnotations(
+    read_only_hint=False,
+    destructive_hint=True,
+    idempotent_hint=False,
+    open_world_hint=False,
+)
+
+_DOMAIN_ERRORS = (
+    ValueError,
+    ArcadeDependencyError,
+    ArcadeQrError,
+    DivingFishError,
+    DXRatingError,
+    LxnsError,
+    httpx.HTTPError,
+    OSError,
+)
+
+
+def _to_tool_error(exc: Exception) -> ToolError:
+    """Convert expected domain, adapter, network, and filesystem errors into actionable `ToolError`s."""
+    if isinstance(exc, ValueError):
+        return ToolError(str(exc))
+    if isinstance(exc, ArcadeDependencyError):
+        return ToolError(
+            f"国服二维码同步缺少可选依赖：{exc}。"
+            "请运行 `uv sync --extra qr`（如需直接识别二维码图片，请再安装 `opencv-python-headless` 或 `pyzbar`）。"
+        )
+    if isinstance(exc, ArcadeQrError):
+        return ToolError(
+            f"国服机台二维码同步失败：{exc}。"
+            "请确认传入的是有效的 `SGWCMAID...` 登录码（或清晰的二维码图片路径/base64），"
+            "且二维码尚未过期后重试。"
+        )
+    if isinstance(exc, DivingFishError):
+        return ToolError(
+            f"水鱼查分器（Diving-Fish）请求失败：{exc}。"
+            "请检查用户名、隐私设置或 `DIVING_FISH_IMPORT_TOKEN` 配置后重试。"
+        )
+    if isinstance(exc, DXRatingError):
+        return ToolError(
+            f"DXRating 社区标签接口失败：{exc}。"
+            "请检查网络连接稍后重试；已有本地缓存时仍可继续离线分析。"
+        )
+    if isinstance(exc, LxnsError):
+        return ToolError(
+            f"落雪查分器（LXNS）请求失败：{exc}。"
+            "请检查 `LXNS_FRIEND_CODE` / `LXNS_API_TOKEN` 配置与账号隐私设置后重试。"
+        )
+    if isinstance(exc, httpx.TimeoutException):
+        return ToolError(
+            f"外部接口请求超时：{exc}。请检查网络状况后稍后重试。"
+        )
+    if isinstance(exc, httpx.HTTPError):
+        return ToolError(
+            f"外部接口网络错误：{exc}。请检查网络连接或稍后重试。"
+        )
+    if isinstance(exc, OSError):
+        return ToolError(
+            f"本地文件或存储读写失败：{exc}。请检查路径是否存在以及 `DATA_DIR` 的读写权限。"
+        )
+    return ToolError(str(exc))
+
+
+@dataclass
+class AppContext:
+    """Lifecycle-managed runtime resources shared by all MCP tool handlers."""
+
+    service: RecommenderService
+    http_client: httpx.AsyncClient | None = None
+    owns_resources: bool = False
+
+
+def _is_loopback_host(host: str) -> bool:
+    normalized = host.strip().lower().strip("[]")
+    if normalized == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(normalized).is_loopback
+    except ValueError:
+        return False
+
+
+class BearerAuthMiddleware:
+    """Constant-time Bearer token ASGI middleware for `streamable-http`."""
+
+    def __init__(self, app: Callable[..., Any], *, token: str) -> None:
+        self.app = app
+        self._expected = token.encode("utf-8")
+
+    async def __call__(
+        self,
+        scope: dict[str, Any],
+        receive: Callable[..., Any],
+        send: Callable[..., Any],
+    ) -> None:
+        if scope.get("type") != "http":
+            await self.app(scope, receive, send)
+            return
+
+        auth_value: bytes = b""
+        for key, value in scope.get("headers") or ():
+            if key.lower() == b"authorization":
+                auth_value = value
+                break
+
+        authorized = False
+        if auth_value:
+            try:
+                scheme, _, credential = auth_value.decode("latin-1").partition(" ")
+            except UnicodeDecodeError:
+                scheme, credential = "", ""
+            if scheme.lower() == "bearer" and credential.strip():
+                authorized = hmac.compare_digest(
+                    credential.strip().encode("utf-8"),
+                    self._expected,
+                )
+
+        if not authorized:
+            body = json.dumps(
+                {
+                    "error": "Unauthorized",
+                    "detail": "Missing or invalid Bearer token.",
+                }
+            ).encode("utf-8")
+            await send(
+                {
+                    "type": "http.response.start",
+                    "status": 401,
+                    "headers": [
+                        (b"content-type", b"application/json"),
+                        (b"www-authenticate", b"Bearer"),
+                        (b"content-length", str(len(body)).encode("ascii")),
+                    ],
+                }
+            )
+            await send({"type": "http.response.body", "body": body})
+            return
+
+        await self.app(scope, receive, send)
 
 
 def create_server(
     service: RecommenderService | None = None,
     *,
     settings: Settings | None = None,
-) -> MCPServer:
-    """Construct and register the 6 `maimai-recommender-mcp` tools on an `MCPServer`."""
+) -> MCPServer[AppContext]:
+    """Construct and register the 8 `maimai-recommender-mcp` tools on an `MCPServer`."""
     resolved_settings = settings or (service.settings if service is not None else get_settings())
-    active_service = service
+    active_ctx: AppContext | None = (
+        AppContext(service=service, http_client=None, owns_resources=False)
+        if service is not None
+        else None
+    )
+
+    @asynccontextmanager
+    async def app_lifespan(_srv: MCPServer[AppContext]) -> AsyncIterator[AppContext]:
+        nonlocal active_ctx
+        if service is not None:
+            ctx = AppContext(service=service, http_client=None, owns_resources=False)
+            active_ctx = ctx
+            try:
+                yield ctx
+            finally:
+                active_ctx = None
+            return
+
+        http_client = httpx.AsyncClient(timeout=30.0)
+        managed_service = RecommenderService(resolved_settings, http_client=http_client)
+        ctx = AppContext(
+            service=managed_service,
+            http_client=http_client,
+            owns_resources=True,
+        )
+        active_ctx = ctx
+        try:
+            yield ctx
+        finally:
+            active_ctx = None
+            managed_service.close()
+            await http_client.aclose()
 
     def _svc() -> RecommenderService:
-        nonlocal active_service
-        if active_service is None:
-            active_service = RecommenderService(resolved_settings)
-        return active_service
+        nonlocal active_ctx
+        if active_ctx is None:
+            # Fallback for direct `server.call_tool(...)` calls outside an active lifespan.
+            http_client = httpx.AsyncClient(timeout=30.0)
+            lazy_service = RecommenderService(resolved_settings, http_client=http_client)
+            active_ctx = AppContext(
+                service=lazy_service,
+                http_client=http_client,
+                owns_resources=True,
+            )
+        return active_ctx.service
 
     server = MCPServer(
         name="maimai-recommender-mcp",
         title="maimai DX Recommender",
-        description="6-axis talent tree, peer B50 reference, and per-0.1-ds tiered push recommender for maimai DX.",
+        description=(
+            "6-axis talent tree, peer B50 reference, and per-0.1-ds tiered push "
+            "recommender for maimai DX."
+        ),
         instructions=SERVER_INSTRUCTIONS,
-        version="0.1.0",
+        version="0.2.0",
+        lifespan=app_lifespan,
     )
 
     @server.tool(
@@ -54,18 +278,33 @@ def create_server(
             "B35/B15 floor diagnostics, DXRating community tag biases, personal_diff offsets, "
             "and (by default) an attached circular radar chart image (PNG/SVG)."
         ),
+        annotations=_READ_ONLY_LOCAL,
+        structured_output=False,
     )
     async def get_player_talent_tree(
-        account: str | None = None,
-        render_chart: bool = True,
+        account: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional account identifier (e.g. 'alice', 'diving_fish:alice', or 'lxns:123456789'). "
+                    "Omit to use the configured default account."
+                )
+            ),
+        ] = None,
+        render_chart: Annotated[
+            bool,
+            Field(
+                description="Whether to attach the rendered circular 6-axis talent radar image (PNG/SVG)."
+            ),
+        ] = True,
     ) -> list[mt.TextContent | mt.ImageContent]:
         try:
             text, _report, image_payload = _svc().get_player_talent_tree(
                 account=account,
                 render_chart=render_chart,
             )
-        except ValueError as exc:
-            raise ToolError(str(exc)) from exc
+        except _DOMAIN_ERRORS as exc:
+            raise _to_tool_error(exc) from exc
         content: list[mt.TextContent | mt.ImageContent] = [
             mt.TextContent(type="text", text=text),
         ]
@@ -85,14 +324,39 @@ def create_server(
         description=(
             "Generate an independent high-frequency B35 + B15 reference list for a target "
             "500-rating bucket (fusing L2 public peer groups and L3 static snapshots, with "
-            "zero-config L1 global popular fallback), annotated against the player's snapshot."
+            "zero-config L1 global popular fallback), annotated against the player's snapshot. "
+            "Each entry includes `chart_uid` for follow-up blacklist/playlist actions."
         ),
+        annotations=_READ_ONLY_LOCAL,
+        structured_output=False,
     )
     async def get_peer_b50_reference(
-        target_rating_bucket: str | None = None,
-        pool: Literal["all", "b15", "b35"] = "all",
-        top_n: int = 20,
-        account: str | None = None,
+        target_rating_bucket: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Target 500-rating bracket string formatted as 'LOW-HIGH' (e.g. '14000-14500'), "
+                    "or a single rating number / 'auto'. Omit to derive from the player's current rating."
+                )
+            ),
+        ] = None,
+        pool: Annotated[
+            Literal["all", "b15", "b35"],
+            Field(description="Chart pool filter: 'all' (B35+B15), 'b15' (new version), or 'b35' (old versions)."),
+        ] = "all",
+        top_n: Annotated[
+            int,
+            Field(description="Maximum entries to return per pool.", ge=1, le=50),
+        ] = 20,
+        account: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional account identifier (e.g. 'alice', 'diving_fish:alice', or 'lxns:123456789'). "
+                    "Omit to use the configured default account."
+                )
+            ),
+        ] = None,
     ) -> str:
         try:
             text, _report = _svc().get_peer_b50_reference(
@@ -101,8 +365,8 @@ def create_server(
                 top_n=top_n,
                 account=account,
             )
-        except ValueError as exc:
-            raise ToolError(str(exc)) from exc
+        except _DOMAIN_ERRORS as exc:
+            raise _to_tool_error(exc) from exc
         return text
 
     @server.tool(
@@ -110,23 +374,94 @@ def create_server(
         description=(
             "Recommend push charts grouped into independent 0.1 official `ds` tiers using a "
             "two-stage pipeline (eligibility filter -> L1 high-rank recall -> personal_diff rerank). "
-            "Supports `auto` humanized step-ladder planning from a target rating and `custom` ds bounds."
+            "Supports `auto` humanized step-ladder planning from a target rating and `custom` ds bounds. "
+            "Each entry includes `chart_uid` for follow-up blacklist/playlist actions."
         ),
+        annotations=_READ_ONLY_LOCAL,
+        structured_output=False,
     )
     async def recommend_by_ds_tiers(
-        strategy: Literal["auto", "custom"] = "auto",
-        target_rating: int | None = None,
-        aggression: Literal["conservative", "balanced", "aggressive"] = "balanced",
-        ds_min: float | None = None,
-        ds_max: float | None = None,
-        pool: Literal["auto", "b15", "b35", "all"] = "auto",
-        focus: Literal["all", "patch", "anti_weakness", "stretch"] = "all",
-        per_tier_limit: int = 5,
-        recall_size: int = 15,
-        min_gain: int = 1,
-        include_tags: list[str] | None = None,
-        exclude_tags: list[str] | None = None,
-        account: str | None = None,
+        strategy: Annotated[
+            Literal["auto", "custom"],
+            Field(
+                description=(
+                    "'auto' builds a humanized step-ladder ds range from the player's rating/target_rating; "
+                    "'custom' uses explicit ds_min/ds_max bounds."
+                )
+            ),
+        ] = "auto",
+        target_rating: Annotated[
+            int | None,
+            Field(
+                description="Target Rating for 'auto' step-ladder planning (e.g. 15000). Omit for next 500-rating milestone.",
+                ge=1000,
+                le=17000,
+            ),
+        ] = None,
+        aggression: Annotated[
+            Literal["conservative", "balanced", "aggressive"],
+            Field(description="Step-ladder stretch aggressiveness for 'auto' strategy."),
+        ] = "balanced",
+        ds_min: Annotated[
+            float | None,
+            Field(description="Lower official chart constant (`ds`) bound for 'custom' strategy.", ge=1.0, le=15.0),
+        ] = None,
+        ds_max: Annotated[
+            float | None,
+            Field(description="Upper official chart constant (`ds`) bound for 'custom' strategy.", ge=1.0, le=15.0),
+        ] = None,
+        pool: Annotated[
+            Literal["auto", "b15", "b35", "all"],
+            Field(description="Chart pool filter: 'auto', 'b15' (new version), 'b35' (old versions), or 'all'."),
+        ] = "auto",
+        focus: Annotated[
+            Literal["all", "patch", "anti_weakness", "stretch"],
+            Field(
+                description=(
+                    "Recommendation focus: 'all' (general push), 'patch' (99.0%-100.4999% quick upgrades), "
+                    "'anti_weakness' (friendly charts targeting weaknesses), or 'stretch' (+0.3 ds push)."
+                )
+            ),
+        ] = "all",
+        per_tier_limit: Annotated[
+            int,
+            Field(description="Maximum charts returned per 0.1 `ds` tier.", ge=1, le=20),
+        ] = 5,
+        recall_size: Annotated[
+            int,
+            Field(description="Stage-1 L1 high-rank recall pool size per 0.1 `ds` tier before personal rerank.", ge=1, le=50),
+        ] = 15,
+        min_gain: Annotated[
+            int,
+            Field(description="Minimum net official Rating gain required to include a chart.", ge=0, le=100),
+        ] = 1,
+        include_tags: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Only include charts having at least one of these DXRating zh-Hans tags. "
+                    f"Canonical 21 tags: {CANONICAL_DXRATING_TAGS}."
+                )
+            ),
+        ] = None,
+        exclude_tags: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "Exclude charts having any of these DXRating zh-Hans tags. "
+                    f"Canonical 21 tags: {CANONICAL_DXRATING_TAGS}."
+                )
+            ),
+        ] = None,
+        account: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional account identifier (e.g. 'alice', 'diving_fish:alice', or 'lxns:123456789'). "
+                    "Omit to use the configured default account."
+                )
+            ),
+        ] = None,
     ) -> str:
         try:
             text, _report = _svc().recommend_by_ds_tiers(
@@ -144,21 +479,43 @@ def create_server(
                 exclude_tags=exclude_tags,
                 account=account,
             )
-        except ValueError as exc:
-            raise ToolError(str(exc)) from exc
+        except _DOMAIN_ERRORS as exc:
+            raise _to_tool_error(exc) from exc
         return text
 
     @server.tool(
         name="explain_chart_fit",
         description=(
             "Inspect a single chart's official `ds`, community `fit_diff`, personal `personal_diff`, "
-            "personal dividend, matched 6-axis/tag impacts, and exact official SS+/SSS/SSS+ net gains."
+            "personal dividend, matched 6-axis/tag impacts, and exact official SS+/SSS/SSS+ net gains. "
+            "Includes `chart_uid` in the heading for follow-up blacklist/playlist actions."
         ),
+        annotations=_READ_ONLY_LOCAL,
+        structured_output=False,
     )
     async def explain_chart_fit(
-        song_query: str,
-        difficulty: str | int | None = None,
-        account: str | None = None,
+        song_query: Annotated[
+            str,
+            Field(description="Song title, DXRating alias, chart_uid (e.g. '11877:dx:3'), or source song ID."),
+        ],
+        difficulty: Annotated[
+            str | int | None,
+            Field(
+                description=(
+                    "Optional difficulty selector: integer 0-4, English name "
+                    "('basic'/'advanced'/'expert'/'master'/'remaster'), or Chinese color ('绿'/'黄'/'红'/'紫'/'白')."
+                )
+            ),
+        ] = None,
+        account: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional account identifier (e.g. 'alice', 'diving_fish:alice', or 'lxns:123456789'). "
+                    "Omit to use the configured default account."
+                )
+            ),
+        ] = None,
     ) -> str:
         try:
             text, _report = _svc().explain_chart_fit(
@@ -166,8 +523,8 @@ def create_server(
                 difficulty=difficulty,
                 account=account,
             )
-        except ValueError as exc:
-            raise ToolError(str(exc)) from exc
+        except _DOMAIN_ERRORS as exc:
+            raise _to_tool_error(exc) from exc
         return text
 
     @server.tool(
@@ -177,12 +534,41 @@ def create_server(
             "into local offline SQLite storage, refreshing the Diving-Fish + DXRating catalog cache "
             "when stale or when `force_refresh_catalog=True`."
         ),
+        annotations=_SYNC_EXTERNAL,
+        structured_output=False,
     )
     async def sync_player_data(
-        provider: Literal["diving_fish", "lxns", "arcade_qr"] | None = None,
-        account: str | None = None,
-        qr_payload: str | None = None,
-        force_refresh_catalog: bool = False,
+        provider: Annotated[
+            Literal["diving_fish", "lxns", "arcade_qr"] | None,
+            Field(
+                description=(
+                    "Score source provider: 'diving_fish', 'lxns', or 'arcade_qr'. "
+                    "Omit to auto-select 'arcade_qr' when qr_payload is given, otherwise DEFAULT_PROVIDER."
+                )
+            ),
+        ] = None,
+        account: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional target username (Diving-Fish) or friend code (LXNS). "
+                    "Omit to sync the configured default account."
+                )
+            ),
+        ] = None,
+        qr_payload: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "CN arcade login QR input for `arcade_qr`: raw `SGWCMAID...` code string, "
+                    "local QR image file path, or base64-encoded image data."
+                )
+            ),
+        ] = None,
+        force_refresh_catalog: Annotated[
+            bool,
+            Field(description="Force re-fetching song catalog, chart_stats, and DXRating tags even if cache is fresh."),
+        ] = False,
     ) -> str:
         try:
             text, _summary = await _svc().sync_player_data(
@@ -191,56 +577,240 @@ def create_server(
                 qr_payload=qr_payload,
                 force_refresh_catalog=force_refresh_catalog,
             )
-        except ValueError as exc:
-            raise ToolError(str(exc)) from exc
+        except _DOMAIN_ERRORS as exc:
+            raise _to_tool_error(exc) from exc
         return text
 
     @server.tool(
-        name="manage_user_prefs",
+        name="manage_peer_group",
         description=(
-            "Manage L2 public peer group (`add_peer`, `remove_peer`, `refresh_peers`), "
-            "chart/tag blacklists (`block_chart`, `unblock_chart`, `block_tag`, `unblock_tag`), "
-            "and arcade push playlists (`save_playlist`, `update_playlist_status`, `delete_playlist`, `list`)."
+            "Manage L2 public peer group accounts used by `get_peer_b50_reference` and `recommend_by_ds_tiers`. "
+            "Supports `list`, `add`, `remove`, and `refresh` actions."
         ),
+        annotations=_SYNC_EXTERNAL,
+        structured_output=False,
     )
-    async def manage_user_prefs(
-        action: str,
-        payload: dict[str, Any] | None = None,
-        account: str | None = None,
+    async def manage_peer_group(
+        action: Annotated[
+            Literal["list", "add", "remove", "refresh"],
+            Field(description="Operation: 'list' all peers, 'add' a peer, 'remove' a peer, or 'refresh' cached B50 scores."),
+        ],
+        account: Annotated[
+            str | None,
+            Field(description="Peer's Diving-Fish username or LXNS friend code (required for 'add'; optional fallback for 'remove'/'refresh')."),
+        ] = None,
+        provider: Annotated[
+            Literal["diving_fish", "lxns"],
+            Field(description="Peer's score provider: 'diving_fish' or 'lxns'."),
+        ] = "diving_fish",
+        peer_id: Annotated[
+            str | None,
+            Field(description="Canonical peer ID formatted as '<provider>:<account>' (e.g. 'diving_fish:bob')."),
+        ] = None,
+        note: Annotated[
+            str | None,
+            Field(description="Optional display note when adding a peer (e.g. 'guild mate')."),
+        ] = None,
+        refresh_after_add: Annotated[
+            bool,
+            Field(description="If true and action='add', immediately fetch the peer's public B50 from the network."),
+        ] = False,
     ) -> str:
         try:
-            text, _result = await _svc().manage_user_prefs(
+            text, _result = await _svc().manage_peer_group(
                 action=action,
-                payload=payload,
+                account=account,
+                provider=provider,
+                peer_id=peer_id,
+                note=note,
+                refresh_after_add=refresh_after_add,
+            )
+        except _DOMAIN_ERRORS as exc:
+            raise _to_tool_error(exc) from exc
+        return text
+
+    @server.tool(
+        name="manage_blacklist",
+        description=(
+            "Manage per-account blocked charts and DXRating tags excluded from recommendations. "
+            "Supports `list`, `block_chart`, `unblock_chart`, `block_tag`, and `unblock_tag`."
+        ),
+        annotations=_MUTATE_LOCAL,
+        structured_output=False,
+    )
+    async def manage_blacklist(
+        action: Annotated[
+            Literal["list", "block_chart", "unblock_chart", "block_tag", "unblock_tag"],
+            Field(description="Blacklist operation to perform."),
+        ],
+        chart_uids: Annotated[
+            list[str] | None,
+            Field(description="List of canonical chart UIDs (e.g. ['11877:dx:3']) for 'block_chart'/'unblock_chart'."),
+        ] = None,
+        song_query: Annotated[
+            str | None,
+            Field(description="Optional song title/alias to resolve into a chart_uid for 'block_chart'/'unblock_chart'."),
+        ] = None,
+        difficulty: Annotated[
+            str | int | None,
+            Field(
+                description=(
+                    "Optional difficulty selector used with `song_query`: integer 0-4, English name "
+                    "('basic'/'advanced'/'expert'/'master'/'remaster'), or Chinese color ('绿'/'黄'/'红'/'紫'/'白')."
+                )
+            ),
+        ] = None,
+        tags: Annotated[
+            list[str] | None,
+            Field(
+                description=(
+                    "DXRating zh-Hans tags for 'block_tag'/'unblock_tag'. "
+                    f"Canonical 21 tags: {CANONICAL_DXRATING_TAGS}."
+                )
+            ),
+        ] = None,
+        account: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional player account identifier (e.g. 'alice' or 'diving_fish:alice'). "
+                    "Omit to use the configured default account."
+                )
+            ),
+        ] = None,
+    ) -> str:
+        try:
+            text, _result = _svc().manage_blacklist(
+                action=action,
+                chart_uids=chart_uids,
+                song_query=song_query,
+                difficulty=difficulty,
+                tags=tags,
                 account=account,
             )
-        except ValueError as exc:
-            raise ToolError(str(exc)) from exc
+        except _DOMAIN_ERRORS as exc:
+            raise _to_tool_error(exc) from exc
+        return text
+
+    @server.tool(
+        name="manage_playlists",
+        description=(
+            "Manage saved arcade push playlists and per-chart completion checklists. "
+            "Supports `list`, `save`, `update_status`, and `delete`."
+        ),
+        annotations=_MUTATE_PLAYLISTS,
+        structured_output=False,
+    )
+    async def manage_playlists(
+        action: Annotated[
+            Literal["list", "save", "update_status", "delete"],
+            Field(description="Playlist operation to perform ('delete' permanently removes the playlist)."),
+        ],
+        playlist_id: Annotated[
+            str | None,
+            Field(description="Playlist ID (optional custom ID for 'save'; required for 'update_status' and 'delete')."),
+        ] = None,
+        name: Annotated[
+            str | None,
+            Field(description="Playlist display name (required for 'save')."),
+        ] = None,
+        chart_uids: Annotated[
+            list[str] | None,
+            Field(description="List of canonical chart UIDs (e.g. ['10103:dx:3', '10104:dx:3']) to store on 'save'."),
+        ] = None,
+        chart_uid: Annotated[
+            str | None,
+            Field(description="Single canonical chart UID (e.g. '10104:dx:3') to update with `status`."),
+        ] = None,
+        status: Annotated[
+            str | None,
+            Field(description="Completion status for `chart_uid` (e.g. 'todo', 'done', 'skipped')."),
+        ] = None,
+        statuses: Annotated[
+            dict[str, str] | None,
+            Field(description="Mapping of chart_uid -> status for batch status updates on 'update_status' or 'save'."),
+        ] = None,
+        account: Annotated[
+            str | None,
+            Field(
+                description=(
+                    "Optional player account identifier (e.g. 'alice' or 'diving_fish:alice'). "
+                    "Omit to use the configured default account."
+                )
+            ),
+        ] = None,
+    ) -> str:
+        try:
+            text, _result = _svc().manage_playlists(
+                action=action,
+                playlist_id=playlist_id,
+                name=name,
+                chart_uids=chart_uids,
+                chart_uid=chart_uid,
+                status=status,
+                statuses=statuses,
+                account=account,
+            )
+        except _DOMAIN_ERRORS as exc:
+            raise _to_tool_error(exc) from exc
         return text
 
     return server
+
+
+def create_http_app(
+    server: MCPServer[Any] | None = None,
+    *,
+    settings: Settings | None = None,
+    **kwargs: Any,
+) -> Callable[..., Any]:
+    """Build the StreamableHTTP ASGI app, optionally protected by Bearer token auth."""
+    resolved_settings = settings or get_settings()
+    target_server = server or mcp
+    host = kwargs.pop("host", resolved_settings.mcp_host)
+    app: Callable[..., Any] = target_server.streamable_http_app(host=host, **kwargs)
+
+    if resolved_settings.mcp_auth_token:
+        logger.info("Enabling Bearer token authentication for streamable-http transport.")
+        return BearerAuthMiddleware(app, token=resolved_settings.mcp_auth_token)
+
+    if not _is_loopback_host(host):
+        logger.warning(
+            "streamable-http server is binding to non-loopback host '%s' WITHOUT MCP_AUTH_TOKEN! "
+            "Set MCP_AUTH_TOKEN in your environment to require Bearer authentication.",
+            host,
+        )
+    return app
 
 
 mcp = create_server()
 
 
 def main() -> None:
-    """CLI entrypoint respecting `MCP_TRANSPORT`, `MCP_HOST`, and `MCP_PORT`."""
+    """CLI entrypoint respecting `MCP_TRANSPORT`, `MCP_HOST`, `MCP_PORT`, and `MCP_AUTH_TOKEN`."""
     settings = get_settings()
     if settings.mcp_transport == "streamable-http":
-        import asyncio
+        import uvicorn
 
-        asyncio.run(
-            mcp.run_streamable_http_async(
-                host=settings.mcp_host,
-                port=settings.mcp_port,
-            )
+        app = create_http_app(mcp, settings=settings)
+        uvicorn.run(
+            app,
+            host=settings.mcp_host,
+            port=settings.mcp_port,
         )
     else:
         mcp.run(transport="stdio")
 
 
-__all__ = ["create_server", "main", "mcp"]
+__all__ = [
+    "AppContext",
+    "BearerAuthMiddleware",
+    "CANONICAL_DXRATING_TAGS",
+    "create_http_app",
+    "create_server",
+    "main",
+    "mcp",
+]
 
 
 if __name__ == "__main__":
