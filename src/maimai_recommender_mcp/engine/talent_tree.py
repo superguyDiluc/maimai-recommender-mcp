@@ -27,7 +27,12 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from statistics import median
 
-from maimai_recommender_mcp.data.rating import calc_target_gains, get_rank_label
+from maimai_recommender_mcp.data.rating import (
+    B15_SIZE,
+    B35_SIZE,
+    calc_target_gains,
+    get_rank_label,
+)
 from maimai_recommender_mcp.schema import (
     CanonicalChart,
     CanonicalScore,
@@ -36,9 +41,6 @@ from maimai_recommender_mcp.schema import (
     TalentDimension,
     TalentTreeReport,
 )
-
-B35_SIZE = 35
-B15_SIZE = 15
 
 MIN_PERSONAL_BIAS = -0.8
 MAX_PERSONAL_BIAS = 0.8
@@ -136,18 +138,14 @@ def ds_bracket(ds: float) -> str:
 
 
 def is_utage_chart(chart: CanonicalChart) -> bool:
-    """Best-effort detection of utage/festival charts excluded from Rating."""
+    """Check canonical `is_utage` flag first, with minimal defensive fallback."""
+    if chart.is_utage:
+        return True
     if chart.ds <= 0:
         return True
     if chart.genre and "宴" in chart.genre:
         return True
     if chart.level_label and "宴" in chart.level_label:
-        return True
-    uid_lower = chart.chart_uid.lower()
-    if "utage" in uid_lower:
-        return True
-    df_id = chart.source_ids.get("diving_fish")
-    if df_id and df_id.isdigit() and int(df_id) >= 100000:
         return True
     return False
 
@@ -222,7 +220,7 @@ class CatalogCalibration:
     @classmethod
     def from_catalog(cls, charts: Sequence[CanonicalChart]) -> CatalogCalibration:
         """Compute dynamic percentile calibration from non-utage catalog charts."""
-        valid = [c for c in charts if not is_utage_chart(c)]
+        valid = [c for c in charts if not is_utage_chart(c) and not c.is_removed]
 
         # 1. Dynamic BPM anchors (P20, P50, P80).
         bpms = sorted(float(c.bpm) for c in valid if c.bpm is not None and c.bpm > 0)
@@ -728,6 +726,21 @@ class TalentTreeEngine:
                 "如需完整双边短板诊断与 B50 外补分挖掘，可启用全量历史成绩模式（可选/后续规划）。"
             )
 
+        # R-13: detect version-transition drift between local score pool flag and catalog `is_new`.
+        pool_mismatch_count = sum(
+            1
+            for s in snapshot.scores
+            if (c := charts_by_uid.get(s.chart_uid)) is not None
+            and not is_utage_chart(c)
+            and not c.is_removed
+            and s.is_b15 != c.is_new
+        )
+        if pool_mismatch_count > 0:
+            notes.append(
+                f"检测到换代池归属变化（有 {pool_mismatch_count} 条本地成绩的 B15/B35 标记与最新曲库 `is_new` 不一致），"
+                "建议重新调用 `sync_player_data` 同步以对齐最新分池。"
+            )
+
         # --------------------------------------------------------------
         # 2. Per-Bracket Player Baseline Centering (with level-fit weight)
         # --------------------------------------------------------------
@@ -738,7 +751,7 @@ class TalentTreeEngine:
 
         for score in snapshot.scores:
             chart = charts_by_uid.get(score.chart_uid)
-            if chart is None or is_utage_chart(chart):
+            if chart is None or is_utage_chart(chart) or chart.is_removed:
                 continue
             op = self.compute_overperform(score, chart)
             if op is None:

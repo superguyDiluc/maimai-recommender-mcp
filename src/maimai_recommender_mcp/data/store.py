@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from maimai_recommender_mcp.constants import B15_SIZE, B35_SIZE
 from maimai_recommender_mcp.schema import (
     CanonicalChart,
     CanonicalScore,
@@ -58,6 +59,9 @@ CREATE TABLE IF NOT EXISTS charts (
     cnt INTEGER NOT NULL DEFAULT 0,
     sss_rate REAL,
     sssp_rate REAL,
+    dist_json TEXT,
+    is_utage INTEGER NOT NULL DEFAULT 0,
+    is_removed INTEGER NOT NULL DEFAULT 0,
     tags_json TEXT NOT NULL DEFAULT '[]',
     source_ids_json TEXT NOT NULL DEFAULT '{}',
     artist TEXT,
@@ -175,8 +179,25 @@ class SQLiteStore:
         self.init_schema()
 
     def init_schema(self) -> None:
-        """Create all required tables and indexes idempotently."""
+        """Create all required tables/indexes and run idempotent column migrations."""
         self._conn.executescript(_SCHEMA_SQL)
+        existing_cols = {
+            str(r["name"])
+            for r in self._conn.execute("PRAGMA table_info(charts)").fetchall()
+        }
+        if "dist_json" not in existing_cols:
+            self._conn.execute("ALTER TABLE charts ADD COLUMN dist_json TEXT;")
+        if "is_utage" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE charts ADD COLUMN is_utage INTEGER NOT NULL DEFAULT 0;"
+            )
+        if "is_removed" not in existing_cols:
+            self._conn.execute(
+                "ALTER TABLE charts ADD COLUMN is_removed INTEGER NOT NULL DEFAULT 0;"
+            )
+        self._conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_charts_removed ON charts(is_removed);"
+        )
         self._conn.commit()
 
     def close(self) -> None:
@@ -248,6 +269,8 @@ class SQLiteStore:
             source_ids["diving_fish"] = str(row["df_song_id"])
         if row["lxns_song_id"] and "lxns" not in source_ids:
             source_ids["lxns"] = str(row["lxns_song_id"])
+        raw_dist = row["dist_json"]
+        dist = json.loads(raw_dist) if raw_dist else None
         return CanonicalChart(
             chart_uid=row["chart_uid"],
             title=row["title"],
@@ -257,6 +280,8 @@ class SQLiteStore:
             ds=float(row["ds"]),
             fit_diff=float(row["fit_diff"]) if row["fit_diff"] is not None else None,
             is_new=bool(row["is_new"]),
+            is_utage=bool(row["is_utage"]),
+            is_removed=bool(row["is_removed"]),
             bpm=float(row["bpm"]) if row["bpm"] is not None else None,
             notes=notes,
             global_avg=float(row["global_avg"]) if row["global_avg"] is not None else None,
@@ -264,6 +289,7 @@ class SQLiteStore:
             cnt=int(row["cnt"]),
             sss_rate=float(row["sss_rate"]) if row["sss_rate"] is not None else None,
             sssp_rate=float(row["sssp_rate"]) if row["sssp_rate"] is not None else None,
+            dist=dist,
             tags=json.loads(row["tags_json"] or "[]"),
             source_ids=source_ids,
             artist=row["artist"],
@@ -288,6 +314,8 @@ class SQLiteStore:
                 c.ds,
                 c.fit_diff,
                 1 if c.is_new else 0,
+                1 if c.is_utage else 0,
+                1 if c.is_removed else 0,
                 c.bpm,
                 _json_dumps(c.notes.to_list()),
                 c.global_avg,
@@ -295,6 +323,7 @@ class SQLiteStore:
                 c.cnt,
                 c.sss_rate,
                 c.sssp_rate,
+                _json_dumps(c.dist) if c.dist is not None else None,
                 _json_dumps(c.tags),
                 _json_dumps(c.source_ids),
                 c.artist,
@@ -310,11 +339,11 @@ class SQLiteStore:
                 """
                 INSERT INTO charts (
                     chart_uid, df_song_id, lxns_song_id, title, aliases_json,
-                    chart_type, level_index, ds, fit_diff, is_new, bpm,
-                    notes_json, global_avg, std_dev, cnt, sss_rate, sssp_rate,
+                    chart_type, level_index, ds, fit_diff, is_new, is_utage, is_removed, bpm,
+                    notes_json, global_avg, std_dev, cnt, sss_rate, sssp_rate, dist_json,
                     tags_json, source_ids_json, artist, genre, version, charter, level_label
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(chart_uid) DO UPDATE SET
                     df_song_id = excluded.df_song_id,
                     lxns_song_id = excluded.lxns_song_id,
@@ -325,6 +354,8 @@ class SQLiteStore:
                     ds = excluded.ds,
                     fit_diff = excluded.fit_diff,
                     is_new = excluded.is_new,
+                    is_utage = excluded.is_utage,
+                    is_removed = excluded.is_removed,
                     bpm = excluded.bpm,
                     notes_json = excluded.notes_json,
                     global_avg = excluded.global_avg,
@@ -332,6 +363,7 @@ class SQLiteStore:
                     cnt = excluded.cnt,
                     sss_rate = excluded.sss_rate,
                     sssp_rate = excluded.sssp_rate,
+                    dist_json = excluded.dist_json,
                     tags_json = excluded.tags_json,
                     source_ids_json = excluded.source_ids_json,
                     artist = excluded.artist,
@@ -343,6 +375,40 @@ class SQLiteStore:
                 rows,
             )
         return len(rows)
+
+    def mark_missing_charts_removed(self, active_chart_uids: Sequence[str]) -> int:
+        """Soft-delete charts absent from `active_chart_uids` (no-op if empty to prevent wipes)."""
+        active_set = set(active_chart_uids)
+        if not active_set:
+            return 0
+        rows = self._conn.execute(
+            "SELECT chart_uid FROM charts WHERE is_removed = 0"
+        ).fetchall()
+        missing = [(str(r[0]),) for r in rows if str(r[0]) not in active_set]
+        if not missing:
+            return 0
+        with self._conn:
+            self._conn.executemany(
+                "UPDATE charts SET is_removed = 1 WHERE chart_uid = ?",
+                missing,
+            )
+        return len(missing)
+
+    def list_available_tags(self) -> list[str]:
+        """Return sorted distinct DXRating/community tags from active non-utage charts."""
+        rows = self._conn.execute(
+            "SELECT tags_json FROM charts WHERE is_removed = 0 AND is_utage = 0"
+        ).fetchall()
+        tags: set[str] = set()
+        for r in rows:
+            raw = r[0]
+            if not raw:
+                continue
+            for tag in json.loads(raw):
+                clean = str(tag).strip()
+                if clean:
+                    tags.add(clean)
+        return sorted(tags)
 
     def get_chart(self, chart_uid: str) -> CanonicalChart | None:
         row = self._conn.execute(
@@ -358,9 +424,15 @@ class SQLiteStore:
         ds_max: float | None = None,
         is_new: bool | None = None,
         min_cnt: int = 0,
+        include_removed: bool = False,
+        include_utage: bool = False,
     ) -> list[CanonicalChart]:
         clauses: list[str] = ["cnt >= ?"]
         params: list[Any] = [int(min_cnt)]
+        if not include_removed:
+            clauses.append("is_removed = 0")
+        if not include_utage:
+            clauses.append("is_utage = 0")
         if ds_min is not None:
             clauses.append("ds >= ?")
             params.append(float(ds_min))
@@ -383,17 +455,16 @@ class SQLiteStore:
         *,
         level_index: int | None = None,
         limit: int = 20,
+        include_removed: bool = False,
     ) -> list[CanonicalChart]:
         q = query.strip()
         if not q:
             return []
         like = f"%{q}%"
-        params: list[Any] = [q, q, q, like, like]
+        removed_clause = "" if include_removed else "AND is_removed = 0"
         level_clause = ""
         if level_index is not None:
             level_clause = "AND level_index = ?"
-            params.append(int(level_index))
-        params.append(int(limit))
         rows = self._conn.execute(
             f"""
             SELECT * FROM charts
@@ -401,13 +472,21 @@ class SQLiteStore:
                 chart_uid = ?
                 OR df_song_id = ?
                 OR lxns_song_id = ?
+                OR EXISTS (
+                    SELECT 1 FROM json_each(source_ids_json)
+                    WHERE CAST(value AS TEXT) = ?
+                )
                 OR title LIKE ? COLLATE NOCASE
                 OR aliases_json LIKE ? COLLATE NOCASE
             )
+            {removed_clause}
             {level_clause}
             ORDER BY
                 CASE WHEN chart_uid = ? THEN 0
-                     WHEN df_song_id = ? OR lxns_song_id = ? THEN 1
+                     WHEN df_song_id = ? OR lxns_song_id = ? OR EXISTS (
+                         SELECT 1 FROM json_each(source_ids_json)
+                         WHERE CAST(value AS TEXT) = ?
+                     ) THEN 1
                      WHEN LOWER(title) = LOWER(?) THEN 2
                      ELSE 3
                 END,
@@ -415,9 +494,9 @@ class SQLiteStore:
                 ds DESC
             LIMIT ?
             """,
-            [q, q, q, like, like]
+            [q, q, q, q, like, like]
             + ([int(level_index)] if level_index is not None else [])
-            + [q, q, q, q, int(limit)],
+            + [q, q, q, q, q, int(limit)],
         ).fetchall()
         return [self._row_to_chart(r) for r in rows]
 
@@ -578,11 +657,11 @@ class SQLiteStore:
         b35_scores = sorted(
             (s.official_rating for s in scores if s.in_b50 and not s.is_b15),
             reverse=True,
-        )[:35]
+        )[:B35_SIZE]
         b15_scores = sorted(
             (s.official_rating for s in scores if s.in_b50 and s.is_b15),
             reverse=True,
-        )[:15]
+        )[:B15_SIZE]
         b35_sum = sum(b35_scores)
         b15_sum = sum(b15_scores)
         return PlayerSnapshot(

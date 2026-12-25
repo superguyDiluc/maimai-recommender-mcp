@@ -5,12 +5,22 @@ from __future__ import annotations
 import pytest
 
 from maimai_recommender_mcp.data.rating import (
+    B15_SIZE,
+    B35_SIZE,
+    B50_SIZE,
+    DEFAULT_RATING_TARGETS,
+    EXTENDED_RATING_TARGETS,
+    MAX_DS,
+    MAX_TARGET_RATING,
+    SSSP_MULTIPLIER,
+    SSS_MULTIPLIER,
     calc_chart_rating,
     calc_target_gains,
     get_rank_label,
     get_rating_coeff,
     min_achievement_for_rating,
 )
+from maimai_recommender_mcp.schema import CanonicalChart
 
 
 @pytest.mark.parametrize(
@@ -171,3 +181,37 @@ def test_negative_inputs_raise() -> None:
         get_rank_label(-1.0)
     with pytest.raises(ValueError):
         min_achievement_for_rating(-2.0, 200)
+
+
+def test_single_source_of_truth_constants_and_dist_rates() -> None:
+    assert B35_SIZE == 35
+    assert B15_SIZE == 15
+    assert B50_SIZE == 50
+    assert MAX_DS == 16.0
+    assert MAX_TARGET_RATING == 20000
+    assert SSS_MULTIPLIER == pytest.approx(21.6)
+    assert SSSP_MULTIPLIER == pytest.approx(22.512)
+    assert DEFAULT_RATING_TARGETS == (("SS+", 99.5), ("SSS", 100.0), ("SSS+", 100.5))
+    assert EXTENDED_RATING_TARGETS[0] == ("S+", 98.0)
+    assert EXTENDED_RATING_TARGETS[1] == ("SS", 99.0)
+
+    # 14-bucket dist: 0..8=D..S, 9=S+, 10=SS, 11=SS+, 12=SSS, 13=SSS+
+    dist = [0, 0, 0, 0, 0, 0, 0, 0, 50, 20, 15, 10, 4, 1]
+    chart = CanonicalChart(
+        chart_uid="dist_test:dx:3",
+        title="DistTest",
+        chart_type="dx",
+        level_index=3,
+        ds=14.6,
+        dist=dist,
+    )
+    assert chart.rank_or_above_rate(9) == pytest.approx(0.50)   # S+ and above
+    assert chart.rank_or_above_rate(10) == pytest.approx(0.30)  # SS and above
+    assert chart.rank_or_above_rate(13) == pytest.approx(0.01)  # SSS+ only
+
+    no_dist = chart.model_copy(update={"dist": None})
+    assert no_dist.rank_or_above_rate(9) is None
+    short_dist = chart.model_copy(update={"dist": [1.0, 2.0]})
+    assert short_dist.rank_or_above_rate(1) is None
+    zero_dist = chart.model_copy(update={"dist": [0.0] * 14})
+    assert zero_dist.rank_or_above_rate(9) is None

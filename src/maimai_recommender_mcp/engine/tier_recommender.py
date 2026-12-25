@@ -15,13 +15,21 @@ from __future__ import annotations
 
 import math
 from collections.abc import Mapping, Sequence
+from statistics import median
 from typing import Literal
 
-from maimai_recommender_mcp.data.rating import calc_target_gains
-from maimai_recommender_mcp.engine.peer_b50 import PeerFreqItem
-from maimai_recommender_mcp.engine.talent_tree import (
+from maimai_recommender_mcp.data.rating import (
     B15_SIZE,
     B35_SIZE,
+    B50_SIZE,
+    EXTENDED_RATING_TARGETS,
+    MAX_DS,
+    SSSP_MULTIPLIER,
+    SSS_MULTIPLIER,
+    calc_target_gains,
+)
+from maimai_recommender_mcp.engine.peer_b50 import PeerFreqItem
+from maimai_recommender_mcp.engine.talent_tree import (
     PlayerTalentProfile,
     TalentTreeEngine,
     format_slot_fill_notice,
@@ -41,9 +49,35 @@ from maimai_recommender_mcp.schema import (
     UserPrefs,
 )
 
-# Official maimai DX SSS (100.0%, coeff 21.6) & SSS+ (100.5%, coeff 22.4 * 100.5/100 = 22.512) multipliers.
-_SSS_MULTIPLIER = 21.6
-_SSSP_MULTIPLIER = 22.512
+# Smooth piecewise-linear anchors eliminating single-point discontinuities (R-06).
+_STAGE_STEP_ANCHORS: tuple[tuple[float, float], ...] = (
+    (10000.0, 1000.0),
+    (12000.0, 800.0),
+    (14000.0, 500.0),
+    (15000.0, 300.0),
+    (15500.0, 250.0),
+)
+_LOW_BONUS_ANCHORS: tuple[tuple[float, float], ...] = (
+    (10000.0, 0.2),
+    (12000.0, 0.1),
+    (13000.0, 0.0),
+)
+
+_S_PLUS_BUCKET_IDX = 9   # Diving-Fish dist index 9 == S+ (98.0%)
+_SS_BUCKET_IDX = 10      # Diving-Fish dist index 10 == SS (99.0%)
+
+
+def _lerp_anchors(x: float, anchors: Sequence[tuple[float, float]]) -> float:
+    """Continuous clamped piecewise-linear interpolation over ascending `(x, y)` anchors."""
+    if not anchors:
+        return 0.0
+    if x <= anchors[0][0]:
+        return anchors[0][1]
+    for (x0, y0), (x1, y1) in zip(anchors, anchors[1:], strict=False):
+        if x <= x1:
+            t = (x - x0) / (x1 - x0) if x1 > x0 else 0.0
+            return y0 + (y1 - y0) * t
+    return anchors[-1][1]
 
 _AGGRESSION_OFFSETS: dict[AggressionLevel, tuple[float, float, float]] = {
     # (delta_low below d_top15, delta_top above d_top15, delta_floor above floor SSS+)
@@ -109,7 +143,7 @@ class TierRecommenderEngine:
                 "推荐按当前水平稳步抬高地板并冲刺更高定数。"
             )
         else:
-            stage_step = 1000 if current_rating <= 12000 else 800
+            stage_step = max(200, int(round(_lerp_anchors(float(current_rating), _STAGE_STEP_ANCHORS))))
             if gap <= stage_step + 200:
                 stage_target = goal_rating
             else:
@@ -120,21 +154,24 @@ class TierRecommenderEngine:
                 )
 
         # Effective top-15 anchor fallback when player snapshot has sparse chart metadata.
-        effective_top15 = d_top15 if d_top15 > 0 else round((max(current_rating, 1000) / 50.0) / 22.0 + 1.4, 2)
-        d_floor_sssp = (floor_rating / _SSSP_MULTIPLIER) if floor_rating > 0 else (effective_top15 - 1.2)
-        d_floor_min_gain = ((floor_rating + 1) / _SSSP_MULTIPLIER) if floor_rating > 0 else (effective_top15 - 1.1)
+        effective_top15 = (
+            d_top15
+            if d_top15 > 0
+            else round((max(current_rating, 1000) / float(B50_SIZE)) / 22.0 + 1.4, 2)
+        )
+        d_floor_sssp = (floor_rating / SSSP_MULTIPLIER) if floor_rating > 0 else (effective_top15 - 1.2)
+        d_floor_min_gain = ((floor_rating + 1) / SSSP_MULTIPLIER) if floor_rating > 0 else (effective_top15 - 1.1)
 
         delta_low, delta_top, delta_floor = _AGGRESSION_OFFSETS.get(
             aggression, _AGGRESSION_OFFSETS["balanced"]
         )
-        # Players <= 12000 typically hold lower rank rates on their B50, so a slight stretch bonus
-        # keeps recommendations in the natural 10+ / 11 push zone instead of sticking too low.
-        if current_rating <= 12000:
-            delta_top += 0.2
-            delta_low = max(0.0, delta_low - 0.1)
+        # Smooth low-rating stretch adjustment (eliminates the 12000 vs 12001 jump).
+        low_bonus = _lerp_anchors(float(current_rating), _LOW_BONUS_ANCHORS)
+        delta_top += low_bonus
+        delta_low = max(0.0, delta_low - low_bonus * 0.5)
 
         # Goal ceiling: strictly capped below target_rating's required SSS `ds`.
-        d_goal_sss = _floor_01((max(goal_rating, current_rating + 100) / 50.0) / _SSS_MULTIPLIER)
+        d_goal_sss = _floor_01((max(goal_rating, current_rating + 100) / float(B50_SIZE)) / SSS_MULTIPLIER)
 
         raw_low = max(d_floor_min_gain, effective_top15 - delta_low)
         raw_high = max(d_floor_sssp + delta_floor, effective_top15 + delta_top)
@@ -142,9 +179,9 @@ class TierRecommenderEngine:
         if focus == "stretch":
             raw_low += 0.3
             raw_high += 0.3
-            d_goal_cap = min(15.0, d_goal_sss + 0.3)
+            d_goal_cap = min(MAX_DS, d_goal_sss + 0.3)
         else:
-            d_goal_cap = min(15.0, d_goal_sss)
+            d_goal_cap = min(MAX_DS, d_goal_sss)
 
         ds_high = _round_01(min(d_goal_cap, raw_high))
         ds_low = _round_01(max(1.0, min(raw_low, ds_high)))
@@ -300,19 +337,28 @@ class TierRecommenderEngine:
         score_map = {s.chart_uid: s for s in snapshot.scores}
         tier_values = _ds_tiers_desc(resolved_low, resolved_high)
 
-        # Group catalog charts by exact 0.1 `ds` tier.
+        # Group catalog charts by exact 0.1 `ds` tier (excluding utage & soft-deleted charts).
         charts_by_tier: dict[float, list[CanonicalChart]] = {t: [] for t in tier_values}
         for chart in charts_by_uid.values():
-            if is_utage_chart(chart):
+            if is_utage_chart(chart) or chart.is_removed:
                 continue
             tier_key = _round_01(chart.ds)
             if tier_key in charts_by_tier:
                 charts_by_tier[tier_key].append(chart)
 
         tiers: list[DsTierGroup] = []
+        adaptive_recall_notes: list[str] = []
         total_recs = 0
+        d_top15_val = profile.report.top15_avg_ds
 
         for tier_ds in tier_values:
+            use_extended_targets = (
+                focus == "stretch"
+                or current_rating < 12500
+                or (d_top15_val > 0 and tier_ds >= d_top15_val + 0.4)
+            )
+            tier_targets = EXTENDED_RATING_TARGETS if use_extended_targets else None
+
             # ----------------------------------------------------------
             # Step A: Eligibility filtering inside THIS 0.1 tier
             # ----------------------------------------------------------
@@ -348,6 +394,7 @@ class TierRecommenderEngine:
                     current_chart_rating,
                     pool_floor,
                     current_achievement=current_acc,
+                    targets=tier_targets,
                     min_gain=min_gain,
                 )
                 if not gains:
@@ -409,13 +456,72 @@ class TierRecommenderEngine:
                 continue
 
             # ----------------------------------------------------------
-            # Step B: L1 Recall by high-rank rate + optional peer boost
+            # Step B: Adaptive L1 Recall using 14-bucket `dist` on high/stretch tiers (R-06)
             # ----------------------------------------------------------
-            sort_key_recall = lambda pair: (
-                pair[0].sssp_rate if pair[0].sssp_rate is not None else -1.0,
-                pair[0].sss_rate if pair[0].sss_rate is not None else -1.0,
-                pair[0].cnt,
+            sssp_vals = [c.sssp_rate for c, _ in eligible if c.sssp_rate is not None]
+            med_sssp = float(median(sssp_vals)) if sssp_vals else 0.0
+            is_high_or_stretch = (
+                med_sssp < 0.05
+                or focus == "stretch"
+                or (d_top15_val > 0 and tier_ds > d_top15_val + 0.3)
             )
+            recall_mode = "sssp"
+            if is_high_or_stretch:
+                sss_vals = [c.sss_rate for c, _ in eligible if c.sss_rate is not None]
+                med_sss = float(median(sss_vals)) if sss_vals else 0.0
+                if med_sss >= 0.05:
+                    recall_mode = "sss"
+                else:
+                    ss_vals = [
+                        r
+                        for c, _ in eligible
+                        if (r := c.rank_or_above_rate(_SS_BUCKET_IDX)) is not None
+                    ]
+                    if ss_vals and float(median(ss_vals)) >= 0.05:
+                        recall_mode = "ss"
+                    else:
+                        s_plus_vals = [
+                            r
+                            for c, _ in eligible
+                            if (r := c.rank_or_above_rate(_S_PLUS_BUCKET_IDX)) is not None
+                        ]
+                        recall_mode = "s_plus" if s_plus_vals else "sss"
+
+            def _rate_or_neg(val: float | None) -> float:
+                return val if val is not None else -1.0
+
+            if recall_mode == "sss":
+                sort_key_recall = lambda pair: (
+                    _rate_or_neg(pair[0].sss_rate),
+                    _rate_or_neg(pair[0].rank_or_above_rate(_SS_BUCKET_IDX)),
+                    _rate_or_neg(pair[0].sssp_rate),
+                    pair[0].cnt,
+                )
+            elif recall_mode == "ss":
+                sort_key_recall = lambda pair: (
+                    _rate_or_neg(pair[0].rank_or_above_rate(_SS_BUCKET_IDX)),
+                    _rate_or_neg(pair[0].rank_or_above_rate(_S_PLUS_BUCKET_IDX)),
+                    _rate_or_neg(pair[0].sss_rate),
+                    pair[0].cnt,
+                )
+            elif recall_mode == "s_plus":
+                sort_key_recall = lambda pair: (
+                    _rate_or_neg(pair[0].rank_or_above_rate(_S_PLUS_BUCKET_IDX)),
+                    _rate_or_neg(pair[0].rank_or_above_rate(_SS_BUCKET_IDX)),
+                    _rate_or_neg(pair[0].sss_rate),
+                    pair[0].cnt,
+                )
+            else:
+                sort_key_recall = lambda pair: (
+                    _rate_or_neg(pair[0].sssp_rate),
+                    _rate_or_neg(pair[0].sss_rate),
+                    pair[0].cnt,
+                )
+
+            if recall_mode != "sssp":
+                mode_label = {"sss": "SSS", "ss": "SS", "s_plus": "S+"}[recall_mode]
+                adaptive_recall_notes.append(f"{tier_ds:.1f} 档（{mode_label}率）")
+
             eligible.sort(key=sort_key_recall, reverse=True)
             if balanced_fair_split:
                 b15_eligible = [p for p in eligible if p[0].is_new]
@@ -508,6 +614,10 @@ class TierRecommenderEngine:
         notes: list[str] = []
         if auto_pool_note:
             notes.append(auto_pool_note)
+        if adaptive_recall_notes:
+            notes.append(
+                f"高难/越级自适应召回：{'、'.join(adaptive_recall_notes)}已自动切换为更稳健的档位达成率召回，避免极低 SSS+ 率噪音主导。"
+            )
         if focus == "patch":
             notes.append("临门一脚补分榜：仅保留 99.0%–100.4999% 且再推能产生真实净涨分的谱面。")
         elif focus == "anti_weakness":

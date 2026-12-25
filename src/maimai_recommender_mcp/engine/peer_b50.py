@@ -20,7 +20,15 @@ from pathlib import Path
 from statistics import median
 from typing import Literal
 
-from maimai_recommender_mcp.data.rating import calc_chart_rating, calc_target_gains
+from maimai_recommender_mcp.data.rating import (
+    B15_SIZE,
+    B35_SIZE,
+    B50_SIZE,
+    MAX_DS,
+    SSSP_MULTIPLIER,
+    calc_chart_rating,
+    calc_target_gains,
+)
 from maimai_recommender_mcp.data.store import SQLiteStore
 from maimai_recommender_mcp.engine.talent_tree import is_utage_chart
 from maimai_recommender_mcp.schema import (
@@ -33,21 +41,21 @@ from maimai_recommender_mcp.schema import (
 
 BUCKET_SIZE = 500
 _BUCKET_RE = re.compile(r"^\s*(\d+)\s*[-_~]\s*(\d+)\s*$")
-_SSSP_MULTIPLIER = 22.512
 
 
-def _l1_ds_bounds(low: int, high: int) -> tuple[float, float]:
-    """Compute L1 fallback `ds` bounds where every chart can reach `low / 50` at SSS+ (100.5%)."""
-    min_rating = max(0.0, low / 50.0)
+def _l1_ds_bounds(low: int, high: int, *, max_ds: float = MAX_DS) -> tuple[float, float]:
+    """Compute L1 fallback `ds` bounds where every chart can reach `low / B50_SIZE` at SSS+."""
+    cap_ds = min(MAX_DS, max(1.0, max_ds))
+    min_rating = max(0.0, low / float(B50_SIZE))
     min_rating_int = math.ceil(min_rating - 1e-9)
-    min_achievable_ds = math.ceil((min_rating / _SSSP_MULTIPLIER) * 10.0 - 1e-9) / 10.0
+    min_achievable_ds = math.ceil((min_rating / SSSP_MULTIPLIER) * 10.0 - 1e-9) / 10.0
     ds_low = max(1.0, round(min_achievable_ds, 1))
-    while ds_low < 15.0 and calc_chart_rating(ds_low, 100.5) < min_rating_int:
+    while ds_low < cap_ds and calc_chart_rating(ds_low, 100.5) < min_rating_int:
         ds_low = round(ds_low + 0.1, 1)
 
     mid_rating = (low + high) / 2.0
-    ds_center = (mid_rating / 50.0) / 22.1
-    ds_high = min(15.0, max(ds_low, round(ds_center + 0.5, 1)))
+    ds_center = (mid_rating / float(B50_SIZE)) / 22.1
+    ds_high = min(cap_ds, max(ds_low, round(ds_center + 0.5, 1)))
     return round(ds_low, 1), round(ds_high, 1)
 
 
@@ -239,13 +247,21 @@ class PeerB50Engine:
         limit: int,
     ) -> dict[str, PeerFreqItem]:
         """Zero-config L1 fallback selecting high-popularity, high-rank charts in target `ds` range."""
-        ds_low, ds_high = _l1_ds_bounds(low, high)
+        catalog_max_ds = max(
+            (c.ds for c in charts_by_uid.values() if not is_utage_chart(c) and not c.is_removed),
+            default=MAX_DS,
+        )
+        cap_ds = min(MAX_DS, max(catalog_max_ds, 1.0))
+        ds_low, ds_high = _l1_ds_bounds(low, high, max_ds=cap_ds)
 
         want_new = pool_filter == "b15"
         pool_charts = [
             c
             for c in charts_by_uid.values()
-            if c.is_new == want_new and not is_utage_chart(c) and ds_low <= c.ds <= ds_high
+            if c.is_new == want_new
+            and not is_utage_chart(c)
+            and not c.is_removed
+            and ds_low <= c.ds <= ds_high
         ]
         # Prefer charts meeting minimum sample count; degrade gracefully for sparse test catalogs.
         qualified = [c for c in pool_charts if c.cnt >= self.l1_min_cnt]
@@ -364,8 +380,8 @@ class PeerB50Engine:
             source_layers_used.append("L3_snapshot")
             notes.append(f"已加载 L3 分段快照 {low}_{high}.json（样本量 {l3_sample_size}）。")
 
-        b35_limit = top_n if top_n is not None else 35
-        b15_limit = top_n if top_n is not None else 15
+        b35_limit = top_n if top_n is not None else B35_SIZE
+        b15_limit = top_n if top_n is not None else B15_SIZE
 
         b35_raw = [item for item in fused.values() if item.pool == "b35"]
         b15_raw = [item for item in fused.values() if item.pool == "b15"]
@@ -384,7 +400,11 @@ class PeerB50Engine:
 
         if used_l1_fallback:
             source_layers_used.append("L1_global_fallback")
-            ds_low, ds_high = _l1_ds_bounds(low, high)
+            catalog_max_ds = max(
+                (c.ds for c in charts_by_uid.values() if not is_utage_chart(c) and not c.is_removed),
+                default=MAX_DS,
+            )
+            ds_low, ds_high = _l1_ds_bounds(low, high, max_ds=min(MAX_DS, max(catalog_max_ds, 1.0)))
             notes.append(
                 f"当前分段 {bucket_str} 暂无 L2/L3 标杆样本，已自动启用 L1 全网热门高评级基线兜底"
                 f"（等效定数区间约 {ds_low:.1f}~{ds_high:.1f}）。"

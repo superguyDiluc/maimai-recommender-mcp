@@ -353,3 +353,109 @@ def test_adapter_registry() -> None:
         registry.get_tag("missing")
     with pytest.raises(KeyError):
         registry.get_score("missing")
+
+
+def test_legacy_db_migration_dist_utage_removed_tags_and_source_ids(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    # Create an old schema DB WITHOUT dist_json, is_utage, is_removed.
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """
+        CREATE TABLE charts (
+            chart_uid TEXT PRIMARY KEY,
+            df_song_id TEXT,
+            lxns_song_id TEXT,
+            title TEXT NOT NULL,
+            aliases_json TEXT NOT NULL DEFAULT '[]',
+            chart_type TEXT NOT NULL,
+            level_index INTEGER NOT NULL,
+            ds REAL NOT NULL,
+            fit_diff REAL,
+            is_new INTEGER NOT NULL DEFAULT 0,
+            bpm REAL,
+            notes_json TEXT NOT NULL DEFAULT '[0,0,0,0,0]',
+            global_avg REAL,
+            std_dev REAL,
+            cnt INTEGER NOT NULL DEFAULT 0,
+            sss_rate REAL,
+            sssp_rate REAL,
+            tags_json TEXT NOT NULL DEFAULT '[]',
+            source_ids_json TEXT NOT NULL DEFAULT '{}',
+            artist TEXT,
+            genre TEXT,
+            version TEXT,
+            charter TEXT,
+            level_label TEXT
+        )
+        """
+    )
+    conn.execute(
+        "INSERT INTO charts (chart_uid, title, chart_type, level_index, ds, cnt, tags_json) "
+        "VALUES ('old:sd:3', 'OldSong', 'sd', 3, 13.0, 100, '[\"耐力\"]')"
+    )
+    conn.commit()
+    conn.close()
+
+    dist_14 = [0, 0, 0, 0, 0, 0, 0, 0, 40, 25, 15, 10, 8, 2]
+    with SQLiteStore(db_path) as store:
+        # Old row survived migration with safe defaults.
+        old = store.get_chart("old:sd:3")
+        assert old is not None and old.dist is None and old.is_utage is False and old.is_removed is False
+
+        active_chart = CanonicalChart(
+            chart_uid="active:dx:3",
+            title="ActiveDX",
+            chart_type="dx",
+            level_index=3,
+            ds=14.6,
+            is_new=True,
+            cnt=500,
+            dist=dist_14,
+            tags=["星星谱", "交互"],
+            source_ids={"diving_fish": "999", "custom_src": "custom_777"},
+        )
+        utage_chart = CanonicalChart(
+            chart_uid="utage:dx:3",
+            title="UtageSong",
+            chart_type="dx",
+            level_index=3,
+            ds=0.0,
+            is_utage=True,
+            cnt=500,
+            tags=["宴谱标签"],
+        )
+        assert store.upsert_charts([active_chart, utage_chart]) == 2
+
+        loaded = store.get_chart("active:dx:3")
+        assert loaded is not None and loaded.dist == dist_14
+
+        # Default get_charts excludes utage & removed charts.
+        assert {c.chart_uid for c in store.get_charts()} == {"old:sd:3", "active:dx:3"}
+        assert {c.chart_uid for c in store.get_charts(include_utage=True)} == {
+            "old:sd:3",
+            "active:dx:3",
+            "utage:dx:3",
+        }
+
+        # search_charts matches arbitrary keys inside source_ids_json.
+        assert [c.chart_uid for c in store.search_charts("custom_777")] == ["active:dx:3"]
+
+        # list_available_tags ignores utage charts and returns sorted distinct tags.
+        assert store.list_available_tags() == ["交互", "星星谱", "耐力"]
+
+        # Empty active list must be a safe no-op.
+        assert store.mark_missing_charts_removed([]) == 0
+        assert len(store.get_charts()) == 2
+
+        # Soft-deleting missing charts hides old:sd:3 from default get_charts/search_charts/tags.
+        assert store.mark_missing_charts_removed(["active:dx:3", "utage:dx:3"]) == 1
+        assert [c.chart_uid for c in store.get_charts()] == ["active:dx:3"]
+        assert store.search_charts("OldSong") == []
+        assert len(store.search_charts("OldSong", include_removed=True)) == 1
+        assert store.list_available_tags() == ["交互", "星星谱"]
+
+        # Re-upserting active chart restores is_removed=0.
+        store.upsert_charts([old])
+        assert {c.chart_uid for c in store.get_charts()} == {"old:sd:3", "active:dx:3"}

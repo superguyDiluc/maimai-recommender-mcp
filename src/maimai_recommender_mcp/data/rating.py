@@ -12,6 +12,17 @@ from __future__ import annotations
 from collections.abc import Sequence
 from decimal import ROUND_CEILING, ROUND_FLOOR, Decimal
 
+from maimai_recommender_mcp.constants import (
+    B15_SIZE,
+    B35_SIZE,
+    B50_SIZE,
+    DEFAULT_RATING_TARGETS,
+    EXTENDED_RATING_TARGETS,
+    MAX_DS,
+    MAX_TARGET_RATING,
+    SSSP_MULTIPLIER,
+    SSS_MULTIPLIER,
+)
 from maimai_recommender_mcp.schema import RatingGainTarget
 
 MAX_EFFECTIVE_ACHIEVEMENT = 100.5
@@ -66,12 +77,6 @@ _RANK_THRESHOLDS_DESC: tuple[tuple[float, str], ...] = (
     (60.0, "B"),
     (50.0, "C"),
     (0.0, "D"),
-)
-
-DEFAULT_RATING_TARGETS: tuple[tuple[str, float], ...] = (
-    ("SS+", 99.5),
-    ("SSS", 100.0),
-    ("SSS+", 100.5),
 )
 
 
@@ -208,8 +213,16 @@ def calc_target_gains(
 
 
 __all__ = [
+    "B15_SIZE",
+    "B35_SIZE",
+    "B50_SIZE",
     "DEFAULT_RATING_TARGETS",
+    "EXTENDED_RATING_TARGETS",
+    "MAX_DS",
     "MAX_EFFECTIVE_ACHIEVEMENT",
+    "MAX_TARGET_RATING",
+    "SSSP_MULTIPLIER",
+    "SSS_MULTIPLIER",
     "calc_chart_rating",
     "calc_target_gains",
     "get_rank_label",

@@ -13,6 +13,8 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, computed_field
 
+from maimai_recommender_mcp.constants import MAX_DS
+
 ChartType = Literal["sd", "dx"]
 DifficultyIndex = Literal[0, 1, 2, 3, 4]
 PoolType = Literal["b15", "b35", "all", "auto"]
@@ -118,9 +120,11 @@ class CanonicalChart(BaseModel):
     aliases: list[str] = Field(default_factory=list)
     chart_type: ChartType
     level_index: int = Field(ge=0, le=4)
-    ds: float = Field(ge=0.0, le=16.0)
+    ds: float = Field(ge=0.0, le=MAX_DS)
     fit_diff: float | None = None
     is_new: bool = False
+    is_utage: bool = False
+    is_removed: bool = False
     bpm: float | None = None
     notes: ChartNotes = Field(default_factory=ChartNotes)
     global_avg: float | None = None
@@ -128,6 +132,7 @@ class CanonicalChart(BaseModel):
     cnt: int = Field(default=0, ge=0)
     sss_rate: float | None = Field(default=None, ge=0.0, le=1.0)
     sssp_rate: float | None = Field(default=None, ge=0.0, le=1.0)
+    dist: list[float] | None = None
     tags: list[str] = Field(default_factory=list)
     source_ids: dict[str, str] = Field(default_factory=dict)
 
@@ -150,6 +155,21 @@ class CanonicalChart(BaseModel):
     @property
     def pool_name(self) -> Literal["b15", "b35"]:
         return "b15" if self.is_new else "b35"
+
+    def rank_or_above_rate(self, min_bucket_idx: int) -> float | None:
+        """Compute share of records reaching bucket >= `min_bucket_idx` from 14-bucket `dist`.
+
+        Diving-Fish bucket order: 0:D, 1:C, 2:B, 3:BB, 4:BBB, 5:A, 6:AA, 7:AAA,
+        8:S, 9:S+, 10:SS, 11:SS+, 12:SSS, 13:SSS+.
+        """
+        if not self.dist or len(self.dist) < 14:
+            return None
+        total = sum(float(x) for x in self.dist[:14] if x is not None and x > 0)
+        if total <= 0.0:
+            return None
+        idx = max(0, min(14, int(min_bucket_idx)))
+        hit = sum(float(x) for x in self.dist[idx:14] if x is not None and x > 0)
+        return max(0.0, min(1.0, hit / total))
 
 
 class CanonicalScore(BaseModel):

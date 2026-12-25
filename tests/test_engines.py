@@ -426,8 +426,8 @@ def test_talent_tree_std_dev_floor_prevents_blowup() -> None:
     ("current_rating", "floor_rating", "d_top15", "goal", "expected_stage", "low_range", "high_range"),
     [
         (10000, 190, 10.5, 15000, 11000, (10.2, 10.6), (11.1, 11.4)),
-        (13000, 255, 12.8, 15000, 13800, (12.3, 12.7), (13.2, 13.5)),
-        (14200, 280, 13.5, 15000, 15000, (13.2, 13.4), (13.7, 13.8)),
+        (13000, 255, 12.8, 15000, 13650, (12.3, 12.7), (13.2, 13.5)),
+        (14200, 280, 13.5, 15000, 14660, (13.2, 13.4), (13.7, 13.8)),
     ],
 )
 def test_step_ladder_humanized_ranges(
@@ -452,10 +452,104 @@ def test_step_ladder_humanized_ranges(
     assert stage_out == expected_stage
     if goal - current_rating > 1000:
         assert notice is not None and str(stage_out) in notice
+    elif stage_out < goal:
+        assert notice is not None and str(stage_out) in notice
     else:
         assert notice is None
     assert low_range[0] <= ds_low <= low_range[1], f"ds_low={ds_low} outside {low_range}"
     assert high_range[0] <= ds_high <= high_range[1], f"ds_high={ds_high} outside {high_range}"
+
+
+def test_step_ladder_smooth_continuity_and_high_rating() -> None:
+    rec_engine = TierRecommenderEngine()
+    res_11999 = rec_engine.compute_step_ladder(
+        current_rating=11999, floor_rating=235, d_top15=11.8, target_rating=15000
+    )
+    res_12000 = rec_engine.compute_step_ladder(
+        current_rating=12000, floor_rating=235, d_top15=11.8, target_rating=15000
+    )
+    res_12001 = rec_engine.compute_step_ladder(
+        current_rating=12001, floor_rating=235, d_top15=11.8, target_rating=15000
+    )
+    # Zero single-point discontinuity across 12000 boundary.
+    assert abs(res_11999[1] - res_12000[1]) <= 2
+    assert abs(res_12000[1] - res_12001[1]) <= 2
+    assert abs(res_11999[3] - res_12001[3]) <= 0.1
+    assert abs(res_11999[4] - res_12001[4]) <= 0.1
+
+    # 15200 -> 16000 decomposes smoothly with stage step ~250–350 (NOT 800!).
+    _g, stage, notice, _lo, _hi = rec_engine.compute_step_ladder(
+        current_rating=15200, floor_rating=302, d_top15=14.3, target_rating=16000
+    )
+    assert 250 <= (stage - 15200) <= 350
+    assert notice is not None and str(stage) in notice
+
+
+def test_high_ds_adaptive_dist_recall_and_extended_stretch_targets() -> None:
+    charts, snapshot = _build_specialist_dataset()
+    # Two 14.6 charts: both have tiny 1% SSS+ rate noise, but c_high_ss has much better SS/S+ rate in dist.
+    c_noisy_sssp = _make_chart(
+        "h146_noisy:dx:3",
+        title="NoisySSSP",
+        ds=14.6,
+        fit_diff=14.6,
+        sss_rate=0.02,
+        sssp_rate=0.015,
+        cnt=500,
+    ).model_copy(update={"dist": [0, 0, 0, 0, 0, 0, 0, 0, 82, 10, 5, 1, 0.5, 1.5]})
+    c_good_ss = _make_chart(
+        "h146_good_ss:dx:3",
+        title="GoodSS",
+        ds=14.6,
+        fit_diff=14.6,
+        sss_rate=0.03,
+        sssp_rate=0.005,
+        cnt=500,
+    ).model_copy(update={"dist": [0, 0, 0, 0, 0, 0, 0, 0, 20, 30, 30, 16, 3.5, 0.5]})
+    charts.extend([c_noisy_sssp, c_good_ss])
+
+    rec_engine = TierRecommenderEngine()
+    report = rec_engine.recommend(
+        snapshot,
+        charts,
+        strategy="custom",
+        ds_min=14.6,
+        ds_max=14.6,
+        pool="b35",
+        recall_size=1,
+        per_tier_limit=1,
+    )
+    assert report.tiers
+    top = report.tiers[0].recommendations[0]
+    assert top.chart_uid == "h146_good_ss:dx:3"
+    assert any("自适应召回" in n for n in report.notes)
+    # High/stretch tier includes extended S+ / SS target gains.
+    labels = [g.label for g in top.target_gains]
+    assert "S+" in labels and "SS" in labels
+
+
+def test_version_transition_is_b15_mismatch_note_and_removed_chart_exclusion() -> None:
+    charts, snapshot = _build_specialist_dataset()
+    # Flip is_new on one chart (simulating a major CN version rotation) and soft-delete a 13.7 chart.
+    rotated = [
+        c.model_copy(update={"is_new": True}) if c.chart_uid == "slide_0:dx:3" else c
+        for c in charts
+    ]
+    removed = _make_chart("removed_137:dx:3", ds=13.7, sssp_rate=0.99).model_copy(
+        update={"is_removed": True}
+    )
+    rotated.append(removed)
+
+    talent_engine = TalentTreeEngine()
+    profile = talent_engine.build_profile(snapshot, rotated)
+    assert any("换代池归属变化" in n and "sync_player_data" in n for n in profile.report.notes)
+
+    rec_engine = TierRecommenderEngine(talent_engine)
+    rec = rec_engine.recommend(
+        snapshot, rotated, profile=profile, strategy="custom", ds_min=13.7, ds_max=13.7, pool="b35"
+    )
+    rec_uids = {r.chart_uid for t in rec.tiers for r in t.recommendations}
+    assert "removed_137:dx:3" not in rec_uids
 
 
 def test_step_ladder_aggression_modes_monotonic() -> None:
