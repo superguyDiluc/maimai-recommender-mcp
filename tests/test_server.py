@@ -586,6 +586,7 @@ async def test_end_to_end_all_eight_tools(tmp_path: Path) -> None:
                 assert "100:sd:3" in fit_md
                 assert "13.7" in fit_md and "13.45" in fit_md
                 assert "星星" in fit_md and "100.55" in fit_md
+                assert "6 维属性影响" not in fit_md
 
                 fit_unplayed_md = _assert_markdown_only(
                     await server.call_tool(
@@ -669,16 +670,16 @@ async def test_lifespan_manages_and_closes_owned_resources(tmp_path: Path) -> No
 
     async with lifespan_cm as app_ctx:
         assert app_ctx.owns_resources is True
-        assert app_ctx.http_client is not None
-        assert app_ctx.http_client.is_closed is False
-        # Service shares the lifespan-owned http_client across adapters.
-        assert app_ctx.service.diving_fish._client is app_ctx.http_client
-        assert app_ctx.service.dxrating._client is app_ctx.http_client
-        assert app_ctx.service.lxns._client is app_ctx.http_client
-        managed_client = app_ctx.http_client
+        assert app_ctx.router is not None
+        # Service shares the lifespan-owned SmartHttpRouter across adapters.
+        assert app_ctx.service.diving_fish._router is app_ctx.router
+        assert app_ctx.service.dxrating._router is app_ctx.router
+        assert app_ctx.service.lxns._router is app_ctx.router
+        direct_client = app_ctx.router._get_direct_client()
+        assert direct_client.is_closed is False
         managed_store = app_ctx.service.store
 
-    assert managed_client.is_closed is True
+    assert direct_client.is_closed is True
     # Confirm SQLite connection was closed on shutdown.
     with pytest.raises(Exception):
         managed_store.list_accounts()
@@ -801,3 +802,103 @@ def test_streamable_http_bearer_auth_and_warnings(tmp_path: Path, caplog: pytest
             r_local = client.post("/mcp", json=init_payload, headers=headers)
             assert r_local.status_code == 200
     assert not any("MCP_AUTH_TOKEN" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_sync_player_data_dxrating_timeout_surfaces_warning(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path / "dx_timeout_data",
+        diving_fish_username="alice",
+        diving_fish_import_token="secret-token-alice",
+        default_provider="diving_fish",
+        network_mode="direct",
+    )
+    alice_records = {
+        "username": "alice",
+        "nickname": "Alice",
+        "records": [
+            {"song_id": 100, "title": "Starlight Slide", "type": "SD", "level_index": 3, "achievements": 100.55, "dxScore": 1700},
+            {"song_id": 10103, "title": "DX Breeze", "type": "DX", "level_index": 3, "achievements": 100.32, "dxScore": 1650},
+        ],
+    }
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as mock:
+        mock.get("https://www.diving-fish.com/api/maimaidxprober/music_data").mock(
+            return_value=httpx.Response(200, json=_build_fixture_songs(), headers={"ETag": '"v1"'})
+        )
+        mock.get("https://www.diving-fish.com/api/maimaidxprober/chart_stats").mock(
+            return_value=httpx.Response(200, json=_build_fixture_stats(), headers={"ETag": '"s1"'})
+        )
+        mock.get("https://miruku.dxrating.net/api/v1/dxdata").mock(
+            side_effect=httpx.ReadTimeout("dxrating timed out")
+        )
+        mock.get("https://www.diving-fish.com/api/maimaidxprober/player/records").mock(
+            return_value=httpx.Response(200, json=alice_records)
+        )
+
+        server = create_server(settings=settings)
+        async with server._lowlevel_server.lifespan(server._lowlevel_server) as app_ctx:
+            # Speed up retry backoff in test
+            assert app_ctx.router is not None
+            app_ctx.router.backoff_base_sec = 0.0
+            sync_md = _assert_markdown_only(
+                await server.call_tool("sync_player_data", {"force_refresh_catalog": True})
+            )
+            assert "diving_fish:alice" in sync_md
+            assert "failed_fallback" in sync_md
+            assert "OVERSEAS_PROXY" in sync_md
+            assert "DXRATING_DATA_URL" in sync_md
+            assert app_ctx.service.store.load_player_snapshot("diving_fish:alice") is not None
+
+
+@pytest.mark.asyncio
+async def test_talent_tree_7d_radar_and_empty_slot_notice(tmp_path: Path) -> None:
+    settings = Settings(
+        data_dir=tmp_path / "talent_7d_data",
+        diving_fish_username="alice",
+        diving_fish_import_token="secret-token-alice",
+        default_provider="diving_fish",
+        network_mode="direct",
+    )
+    alice_records = {
+        "username": "alice",
+        "nickname": "Alice",
+        "records": [
+            {"song_id": 100, "title": "Starlight Slide", "type": "SD", "level_index": 3, "achievements": 100.55, "dxScore": 1700},
+            {"song_id": 101, "title": "Tap Fury", "type": "SD", "level_index": 3, "achievements": 99.80, "dxScore": 1520},
+            {"song_id": 102, "title": "Endurance Stream", "type": "SD", "level_index": 3, "achievements": 99.20, "dxScore": 1400},
+            {"song_id": 10103, "title": "DX Breeze", "type": "DX", "level_index": 3, "achievements": 100.32, "dxScore": 1650},
+            {"song_id": 10105, "title": "Patch Me Up", "type": "DX", "level_index": 3, "achievements": 99.85, "dxScore": 1550},
+        ],
+    }
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as mock:
+        mock.get("https://www.diving-fish.com/api/maimaidxprober/music_data").mock(
+            return_value=httpx.Response(200, json=_build_fixture_songs(), headers={"ETag": '"v1"'})
+        )
+        mock.get("https://www.diving-fish.com/api/maimaidxprober/chart_stats").mock(
+            return_value=httpx.Response(200, json=_build_fixture_stats(), headers={"ETag": '"s1"'})
+        )
+        mock.get("https://miruku.dxrating.net/api/v1/dxdata").mock(
+            return_value=httpx.Response(200, json=_build_fixture_dxdata(), headers={"ETag": '"d1"'})
+        )
+        mock.get("https://www.diving-fish.com/api/maimaidxprober/player/records").mock(
+            return_value=httpx.Response(200, json=alice_records)
+        )
+
+        server = create_server(settings=settings)
+        async with server._lowlevel_server.lifespan(server._lowlevel_server):
+            await server.call_tool("sync_player_data", {"force_refresh_catalog": True})
+            talent_res = await server.call_tool(
+                "get_player_talent_tree",
+                {"account": "alice", "render_chart": True},
+            )
+            talent_md = _assert_markdown_only(talent_res)
+            assert "空槽" in talent_md
+            assert "高速爆发" in talent_md
+            assert "低中速控准" in talent_md
+            assert "绝赞密度" in talent_md
+            assert len(talent_res.content) == 2
+            assert isinstance(talent_res.content[1], mt.ImageContent)
+            assert talent_res.content[1].mime_type == "image/png"
+            assert base64.b64decode(talent_res.content[1].data).startswith(b"\x89PNG\r\n\x1a\n")

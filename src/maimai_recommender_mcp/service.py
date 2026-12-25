@@ -23,6 +23,7 @@ from maimai_recommender_mcp.engine.tier_recommender import (
     TierRecommenderEngine,
     format_tier_report_markdown,
 )
+from maimai_recommender_mcp.net.router import SmartHttpRouter
 from maimai_recommender_mcp.schema import (
     AggressionLevel,
     CanonicalChart,
@@ -107,6 +108,8 @@ def _format_talent_tree_markdown(report: TalentTreeReport) -> str:
             + (f" ｜ 平均拟合定数：`{report.avg_fit_diff:.2f}`" if report.avg_fit_diff is not None else "")
         ),
     ]
+    if report.slot_fill_notice:
+        lines.append(f"> {report.slot_fill_notice}")
     if report.dimensions:
         lines.append("\n| 维度 | 评分 | 体感偏移 (`personal_diff`) | 样本 | 置信度 |")
         lines.append("| :--- | :---: | :---: | :---: | :---: |")
@@ -201,7 +204,7 @@ def _format_chart_fit_markdown(report: ChartFitReport, alternatives: Sequence[Ca
         lines.append(f"- **谱面标签**：{'、'.join(chart.tags)}")
     if report.dimension_impacts:
         parts = [f"`{k}` `{v:+.2f}`" for k, v in report.dimension_impacts.items()]
-        lines.append(f"- **6 维属性影响**：{' ｜ '.join(parts)}")
+        lines.append(f"- **7 维属性影响**：{' ｜ '.join(parts)}")
     if report.tag_impacts:
         parts = [f"`{k}` `{v:+.2f}`" for k, v in report.tag_impacts.items()]
         lines.append(f"- **Tag 影响**：{' ｜ '.join(parts)}")
@@ -236,6 +239,7 @@ class RecommenderService:
         dxrating: DXRatingAdapter | None = None,
         lxns: LxnsAdapter | None = None,
         arcade_qr: ArcadeQrAdapter | None = None,
+        router: SmartHttpRouter | None = None,
         http_client: httpx.AsyncClient | None = None,
     ) -> None:
         self.settings = settings or get_settings()
@@ -243,16 +247,39 @@ class RecommenderService:
         self._owns_store = store is None
         self.store = store or SQLiteStore(self.settings.db_path)
 
+        if router is not None:
+            self.router = router
+            self._owns_router = False
+        elif http_client is not None:
+            self.router = SmartHttpRouter(
+                network_mode=self.settings.network_mode,
+                overseas_proxy=self.settings.overseas_proxy,
+                domestic_domains=(
+                    self.settings.diving_fish_base_url,
+                    self.settings.lxns_base_url,
+                ),
+                client=http_client,
+            )
+            self._owns_router = False
+        else:
+            self.router = SmartHttpRouter.from_settings(self.settings)
+            self._owns_router = True
+
         self.diving_fish = diving_fish or DivingFishAdapter(
             username=self.settings.diving_fish_username,
             import_token=self.settings.diving_fish_import_token,
-            client=http_client,
+            base_url=self.settings.diving_fish_base_url,
+            router=self.router,
         )
-        self.dxrating = dxrating or DXRatingAdapter(client=http_client)
+        self.dxrating = dxrating or DXRatingAdapter(
+            url=self.settings.dxrating_data_url,
+            router=self.router,
+        )
         self.lxns = lxns or LxnsAdapter(
             friend_code=self.settings.lxns_friend_code,
             api_token=self.settings.lxns_api_token,
-            client=http_client,
+            base_url=self.settings.lxns_base_url,
+            router=self.router,
         )
         self.arcade_qr = arcade_qr or ArcadeQrAdapter(
             store=self.store,
@@ -268,7 +295,14 @@ class RecommenderService:
         self.registry.register_score(self.lxns)
         self.registry.register_score(self.arcade_qr)
 
-        self.merger = CatalogMerger(self.store, self.diving_fish, self.dxrating)
+        self.merger = CatalogMerger(
+            self.store,
+            self.diving_fish,
+            self.dxrating,
+            catalog_ttl_sec=self.settings.catalog_ttl_sec,
+            stats_ttl_sec=self.settings.stats_ttl_sec,
+            tags_ttl_sec=self.settings.tags_ttl_sec,
+        )
         self.talent_engine = TalentTreeEngine()
         self.peer_engine = PeerB50Engine(
             store=self.store,
@@ -280,6 +314,14 @@ class RecommenderService:
         """Close owned SQLite resources."""
         if self._owns_store:
             self.store.close()
+
+    async def aclose(self) -> None:
+        """Close owned HTTP router and SQLite resources."""
+        try:
+            if self._owns_router:
+                await self.router.aclose()
+        finally:
+            self.close()
 
     def _resolve_account_key(
         self,
@@ -340,7 +382,7 @@ class RecommenderService:
         account: str | None = None,
         render_chart: bool = True,
     ) -> tuple[str, TalentTreeReport, tuple[bytes, str] | None]:
-        """Compute 6-axis talent tree report and optionally render radar PNG/SVG."""
+        """Compute 7-axis talent tree report and optionally render radar PNG/SVG."""
         _account_key, snapshot, charts = self._require_snapshot_and_charts(account)
         profile = self.talent_engine.build_profile(snapshot, charts)
         report = profile.report
@@ -537,6 +579,8 @@ class RecommenderService:
                 f" / Tag `{catalog_result.tags_status}`，Tag 覆盖率 `{catalog_result.tag_match_rate:.1%}`）"
             ),
         ]
+        if catalog_result.tags_warning:
+            lines.append(f"> ⚠️ {catalog_result.tags_warning}")
         return "\n".join(lines), result_payload
 
     # ------------------------------------------------------------------

@@ -29,6 +29,7 @@ from maimai_recommender_mcp.adapters.diving_fish import DivingFishError
 from maimai_recommender_mcp.adapters.dxrating import DXRatingError
 from maimai_recommender_mcp.adapters.lxns import LxnsError
 from maimai_recommender_mcp.config import Settings, get_settings
+from maimai_recommender_mcp.net.router import SmartHttpRouter
 from maimai_recommender_mcp.service import RecommenderService
 
 logger = logging.getLogger(__name__)
@@ -133,7 +134,7 @@ class AppContext:
     """Lifecycle-managed runtime resources shared by all MCP tool handlers."""
 
     service: RecommenderService
-    http_client: httpx.AsyncClient | None = None
+    router: SmartHttpRouter | None = None
     owns_resources: bool = False
 
 
@@ -214,7 +215,7 @@ def create_server(
     """Construct and register the 8 `maimai-recommender-mcp` tools on an `MCPServer`."""
     resolved_settings = settings or (service.settings if service is not None else get_settings())
     active_ctx: AppContext | None = (
-        AppContext(service=service, http_client=None, owns_resources=False)
+        AppContext(service=service, router=service.router, owns_resources=False)
         if service is not None
         else None
     )
@@ -223,7 +224,7 @@ def create_server(
     async def app_lifespan(_srv: MCPServer[AppContext]) -> AsyncIterator[AppContext]:
         nonlocal active_ctx
         if service is not None:
-            ctx = AppContext(service=service, http_client=None, owns_resources=False)
+            ctx = AppContext(service=service, router=service.router, owns_resources=False)
             active_ctx = ctx
             try:
                 yield ctx
@@ -231,11 +232,11 @@ def create_server(
                 active_ctx = None
             return
 
-        http_client = httpx.AsyncClient(timeout=30.0)
-        managed_service = RecommenderService(resolved_settings, http_client=http_client)
+        router = SmartHttpRouter.from_settings(resolved_settings)
+        managed_service = RecommenderService(resolved_settings, router=router)
         ctx = AppContext(
             service=managed_service,
-            http_client=http_client,
+            router=router,
             owns_resources=True,
         )
         active_ctx = ctx
@@ -243,18 +244,18 @@ def create_server(
             yield ctx
         finally:
             active_ctx = None
-            managed_service.close()
-            await http_client.aclose()
+            await managed_service.aclose()
+            await router.aclose()
 
     def _svc() -> RecommenderService:
         nonlocal active_ctx
         if active_ctx is None:
             # Fallback for direct `server.call_tool(...)` calls outside an active lifespan.
-            http_client = httpx.AsyncClient(timeout=30.0)
-            lazy_service = RecommenderService(resolved_settings, http_client=http_client)
+            router = SmartHttpRouter.from_settings(resolved_settings)
+            lazy_service = RecommenderService(resolved_settings, router=router)
             active_ctx = AppContext(
                 service=lazy_service,
-                http_client=http_client,
+                router=router,
                 owns_resources=True,
             )
         return active_ctx.service
@@ -263,7 +264,7 @@ def create_server(
         name="maimai-recommender-mcp",
         title="maimai DX Recommender",
         description=(
-            "6-axis talent tree, peer B50 reference, and per-0.1-ds tiered push "
+            "7-axis talent tree, peer B50 reference, and per-0.1-ds tiered push "
             "recommender for maimai DX."
         ),
         instructions=SERVER_INSTRUCTIONS,
@@ -274,7 +275,7 @@ def create_server(
     @server.tool(
         name="get_player_talent_tree",
         description=(
-            "Analyze the player's latest offline scores into a 6-axis universal talent tree, "
+            "Analyze the player's latest offline scores into a 7-axis universal talent tree, "
             "B35/B15 floor diagnostics, DXRating community tag biases, personal_diff offsets, "
             "and (by default) an attached circular radar chart image (PNG/SVG)."
         ),
@@ -294,7 +295,7 @@ def create_server(
         render_chart: Annotated[
             bool,
             Field(
-                description="Whether to attach the rendered circular 6-axis talent radar image (PNG/SVG)."
+                description="Whether to attach the rendered circular 7-axis talent radar image (PNG/SVG)."
             ),
         ] = True,
     ) -> list[mt.TextContent | mt.ImageContent]:
@@ -487,7 +488,7 @@ def create_server(
         name="explain_chart_fit",
         description=(
             "Inspect a single chart's official `ds`, community `fit_diff`, personal `personal_diff`, "
-            "personal dividend, matched 6-axis/tag impacts, and exact official SS+/SSS/SSS+ net gains. "
+            "personal dividend, matched 7-axis/tag impacts, and exact official SS+/SSS/SSS+ net gains. "
             "Includes `chart_uid` in the heading for follow-up blacklist/playlist actions."
         ),
         annotations=_READ_ONLY_LOCAL,
