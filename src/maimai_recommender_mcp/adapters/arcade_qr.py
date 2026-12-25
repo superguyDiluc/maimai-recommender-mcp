@@ -24,7 +24,7 @@ from pathlib import Path
 from typing import Any
 
 from maimai_recommender_mcp.adapters.base import ScoreAdapter
-from maimai_recommender_mcp.data.rating import calc_chart_rating
+from maimai_recommender_mcp.data.rating import B15_SIZE, B35_SIZE, calc_chart_rating
 from maimai_recommender_mcp.data.store import SQLiteStore
 from maimai_recommender_mcp.schema import (
     CanonicalChart,
@@ -425,12 +425,12 @@ class ArcadeQrAdapter(ScoreAdapter):
             (s for s in all_scores if not s.is_b15),
             key=lambda s: (s.official_rating, s.achievement),
             reverse=True,
-        )[:35]
+        )[:B35_SIZE]
         b15_sorted = sorted(
             (s for s in all_scores if s.is_b15),
             key=lambda s: (s.official_rating, s.achievement),
             reverse=True,
-        )[:15]
+        )[:B15_SIZE]
         b35_uids = [s.chart_uid for s in b35_sorted]
         b15_uids = [s.chart_uid for s in b15_sorted]
         b50_set = set(b35_uids) | set(b15_uids)

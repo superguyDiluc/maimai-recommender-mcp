@@ -28,13 +28,16 @@ class Settings(BaseSettings):
         extra="ignore",
     )
 
-    default_provider: Literal["diving_fish", "lxns"] = "diving_fish"
+    default_provider: Literal["diving_fish", "lxns", "arcade_qr"] = "diving_fish"
 
     diving_fish_username: str | None = None
     diving_fish_import_token: str | None = None
 
     lxns_friend_code: str | None = None
     lxns_api_token: str | None = None
+    lxns_token_type: Literal["developer", "personal"] = "developer"
+
+    enable_lxns_aliases: bool = True
 
     network_mode: Literal["auto", "direct", "proxy_all"] = "auto"
     overseas_proxy: str | None = None
@@ -46,6 +49,7 @@ class Settings(BaseSettings):
     catalog_ttl_sec: int = Field(default=86400, ge=0)
     stats_ttl_sec: int = Field(default=43200, ge=0)
     tags_ttl_sec: int = Field(default=86400, ge=0)
+    aliases_ttl_sec: int = Field(default=86400, ge=0)
 
     mcp_transport: Literal["stdio", "streamable-http"] = "stdio"
     mcp_host: str = "127.0.0.1"
@@ -69,11 +73,12 @@ class Settings(BaseSettings):
             return None
         return value.strip() if isinstance(value, str) else value
 
-    @field_validator("network_mode", mode="before")
+    @field_validator("default_provider", "lxns_token_type", "network_mode", mode="before")
     @classmethod
-    def _normalize_network_mode(cls, value: object) -> object:
+    def _normalize_enum_or_default(cls, value: object, info: ValidationInfo) -> object:
+        field_name = info.field_name or ""
         if value is None or (isinstance(value, str) and not value.strip()):
-            return "auto"
+            return cls.model_fields[field_name].default
         return value.strip().lower() if isinstance(value, str) else value
 
     @field_validator(
@@ -97,6 +102,7 @@ class Settings(BaseSettings):
         "catalog_ttl_sec",
         "stats_ttl_sec",
         "tags_ttl_sec",
+        "aliases_ttl_sec",
         mode="before",
     )
     @classmethod
@@ -130,6 +136,8 @@ class Settings(BaseSettings):
             return f"diving_fish:{self.diving_fish_username}"
         if self.lxns_friend_code:
             return f"lxns:{self.lxns_friend_code}"
+        if self.default_provider == "arcade_qr":
+            return "arcade_qr:default"
         return "default"
 
     def ensure_dirs(self) -> None:

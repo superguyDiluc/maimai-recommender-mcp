@@ -2,9 +2,9 @@
 
 Supports:
 - `GET /api/v0/maimai/song/list?notes=true` (optional catalog metadata)
-- `GET /api/v0/maimai/player/{friend_code}/bests` (B35 + B15; also used for `fetch_peer_bests`)
-- `GET /api/v0/maimai/player/{friend_code}/scores` (full historical scores when token allows)
-- Auth header: `Authorization` (developer token, default) or `X-User-Token` (personal token).
+- `GET /api/v0/maimai/alias/list` (public CN community song aliases, no auth required)
+- `GET /api/v0/maimai/player/{friend_code}/bests` & `/scores` (developer token, `Authorization`)
+- `GET /api/v0/user/maimai/player/bests` & `/scores` (personal token, `X-User-Token`)
 """
 
 from __future__ import annotations
@@ -16,7 +16,7 @@ import httpx
 
 from maimai_recommender_mcp.adapters.base import CatalogAdapter, ScoreAdapter
 from maimai_recommender_mcp.adapters.dxrating import normalize_title
-from maimai_recommender_mcp.data.rating import calc_chart_rating
+from maimai_recommender_mcp.data.rating import B15_SIZE, B35_SIZE, calc_chart_rating
 from maimai_recommender_mcp.schema import (
     CanonicalChart,
     CanonicalScore,
@@ -47,12 +47,42 @@ def _normalize_lxns_type(raw_type: str) -> ChartType | None:
     return None
 
 
+def _derive_user_base_url(base_url: str) -> str:
+    cleaned = base_url.rstrip("/")
+    if "/api/v0/maimai" in cleaned:
+        prefix, _, suffix = cleaned.rpartition("/api/v0/maimai")
+        return f"{prefix}/api/v0/user/maimai{suffix}"
+    if cleaned.endswith("/maimai"):
+        return f"{cleaned[:-len('/maimai')]}/user/maimai"
+    return f"{cleaned}/user/maimai"
+
+
+def build_title_index(
+    charts_by_source_id: dict[str, list[CanonicalChart]] | None,
+) -> dict[tuple[str, ChartType, int], CanonicalChart]:
+    """Pre-build an O(1) `(normalized_title, chart_type, level_index) -> chart` lookup."""
+    index: dict[tuple[str, ChartType, int], CanonicalChart] = {}
+    if not charts_by_source_id:
+        return index
+    seen: set[str] = set()
+    for charts in charts_by_source_id.values():
+        for chart in charts:
+            if chart.chart_uid in seen:
+                continue
+            seen.add(chart.chart_uid)
+            key = (normalize_title(chart.title), chart.chart_type, chart.level_index)
+            index.setdefault(key, chart)
+    return index
+
+
 def _resolve_chart(
     song_id: str,
     chart_type: ChartType,
     level_index: int,
     song_name: str | None,
     charts_by_source_id: dict[str, list[CanonicalChart]] | None,
+    *,
+    title_index: dict[tuple[str, ChartType, int], CanonicalChart] | None = None,
 ) -> CanonicalChart | None:
     if not charts_by_source_id:
         return None
@@ -76,19 +106,10 @@ def _resolve_chart(
                 return chart
 
     if song_name:
-        norm_name = normalize_title(song_name)
-        seen: set[str] = set()
-        for charts in charts_by_source_id.values():
-            for chart in charts:
-                if chart.chart_uid in seen:
-                    continue
-                seen.add(chart.chart_uid)
-                if (
-                    chart.chart_type == chart_type
-                    and chart.level_index == level_index
-                    and normalize_title(chart.title) == norm_name
-                ):
-                    return chart
+        resolved_title_index = (
+            title_index if title_index is not None else build_title_index(charts_by_source_id)
+        )
+        return resolved_title_index.get((normalize_title(song_name), chart_type, level_index))
 
     return None
 
@@ -131,12 +152,12 @@ def _build_snapshot(
         (s for s in scores if s.in_b50 and not s.is_b15),
         key=lambda s: (s.official_rating, s.achievement),
         reverse=True,
-    )[:35]
+    )[:B35_SIZE]
     b15_sorted = sorted(
         (s for s in scores if s.in_b50 and s.is_b15),
         key=lambda s: (s.official_rating, s.achievement),
         reverse=True,
-    )[:15]
+    )[:B15_SIZE]
     b35_rating = sum(s.official_rating for s in b35_sorted)
     b15_rating = sum(s.official_rating for s in b15_sorted)
     return PlayerSnapshot(
@@ -166,7 +187,8 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
         friend_code: str | None = None,
         api_token: str | None = None,
         *,
-        token_header: Literal["Authorization", "X-User-Token"] = "Authorization",
+        token_type: Literal["developer", "personal"] = "developer",
+        token_header: Literal["Authorization", "X-User-Token"] | None = None,
         base_url: str = DEFAULT_LXNS_BASE_URL,
         timeout: float = 30.0,
         client: httpx.AsyncClient | None = None,
@@ -174,23 +196,42 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
     ) -> None:
         self.friend_code = friend_code
         self.api_token = api_token
-        self.token_header = token_header
+        self.token_type: Literal["developer", "personal"] = token_type
+        self.token_header: Literal["Authorization", "X-User-Token"] = (
+            token_header
+            if token_header is not None
+            else ("X-User-Token" if token_type == "personal" else "Authorization")
+        )
         self.base_url = base_url.rstrip("/")
+        self.user_base_url = _derive_user_base_url(self.base_url)
         self.timeout = timeout
         self._client = client
         self._router = router
 
-    def _auth_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+    def _auth_headers(
+        self,
+        extra: dict[str, str] | None = None,
+        *,
+        include_auth: bool = True,
+    ) -> dict[str, str]:
         headers: dict[str, str] = {}
-        if self.api_token:
+        if include_auth and self.api_token:
             headers[self.token_header] = self.api_token
         if extra:
             headers.update(extra)
         return headers
 
-    async def _get(self, path: str, *, extra_headers: dict[str, str] | None = None) -> httpx.Response:
-        url = f"{self.base_url}/{path.lstrip('/')}"
-        headers = self._auth_headers(extra_headers)
+    async def _get(
+        self,
+        path: str,
+        *,
+        extra_headers: dict[str, str] | None = None,
+        use_user_base: bool = False,
+        include_auth: bool = True,
+    ) -> httpx.Response:
+        root = self.user_base_url if use_user_base else self.base_url
+        url = f"{root}/{path.lstrip('/')}"
+        headers = self._auth_headers(extra_headers, include_auth=include_auth)
         if self._router is not None:
             return await self._router.request(
                 "GET",
@@ -202,6 +243,62 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
             return await self._client.get(url, headers=headers)
         async with httpx.AsyncClient(timeout=self.timeout) as client:
             return await client.get(url, headers=headers)
+
+    async def fetch_aliases(
+        self,
+        *,
+        etag: str | None = None,
+    ) -> tuple[dict[str, list[str]], str | None] | None:
+        """Fetch public CN community song aliases from `/api/v0/maimai/alias/list`."""
+        extra: dict[str, str] = {}
+        if etag:
+            extra["If-None-Match"] = etag
+
+        resp = await self._get(
+            "/alias/list",
+            extra_headers=extra,
+            use_user_base=False,
+            include_auth=False,
+        )
+        if resp.status_code == 304:
+            return None
+        resp.raise_for_status()
+
+        data = _unwrap_data(resp.json())
+        raw_items: Any
+        if isinstance(data, dict):
+            raw_items = data.get("aliases")
+            if not isinstance(raw_items, list):
+                raise LxnsError("Missing 'aliases' list in LXNS /alias/list payload")
+        elif isinstance(data, list):
+            raw_items = data
+        else:
+            raise LxnsError(f"Expected dict or list from LXNS /alias/list, got {type(data).__name__}")
+
+        aliases_by_song_id: dict[str, list[str]] = {}
+        for entry in raw_items:
+            if not isinstance(entry, dict):
+                continue
+            raw_song_id = entry.get("song_id")
+            if raw_song_id is None:
+                continue
+            song_id = str(raw_song_id).strip()
+            if not song_id:
+                continue
+            raw_aliases = entry.get("aliases")
+            if not isinstance(raw_aliases, list):
+                continue
+            bucket = aliases_by_song_id.setdefault(song_id, [])
+            seen = set(bucket)
+            for item in raw_aliases:
+                if not isinstance(item, str):
+                    continue
+                cleaned = item.strip()
+                if cleaned and cleaned not in seen:
+                    seen.add(cleaned)
+                    bucket.append(cleaned)
+
+        return aliases_by_song_id, resp.headers.get("ETag")
 
     async def fetch_catalog(
         self,
@@ -277,6 +374,7 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
         record: dict[str, Any],
         *,
         charts_by_source_id: dict[str, list[CanonicalChart]] | None,
+        title_index: dict[tuple[str, ChartType, int], CanonicalChart] | None = None,
         is_b15_override: bool | None,
         in_b50: bool,
         synced_at: datetime,
@@ -299,7 +397,14 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
 
         song_id = str(raw_song_id)
         song_name = _optional_str(record.get("song_name") or record.get("title"))
-        matched = _resolve_chart(song_id, chart_type, level_index, song_name, charts_by_source_id)
+        matched = _resolve_chart(
+            song_id,
+            chart_type,
+            level_index,
+            song_name,
+            charts_by_source_id,
+            title_index=title_index,
+        )
         chart_uid = (
             matched.chart_uid
             if matched is not None
@@ -333,12 +438,20 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
             in_b50=in_b50,
         )
 
-    async def _fetch_bests_raw(self, friend_code: str) -> dict[str, Any]:
-        resp = await self._get(f"/player/{friend_code}/bests")
+    async def _fetch_bests_raw(
+        self,
+        friend_code: str,
+        *,
+        use_user_base: bool = False,
+        include_auth: bool = True,
+    ) -> dict[str, Any]:
+        path = "/player/bests" if use_user_base else f"/player/{friend_code}/bests"
+        resp = await self._get(path, use_user_base=use_user_base, include_auth=include_auth)
         if resp.status_code in (400, 401, 403, 404):
+            target = "personal token account" if use_user_base else repr(friend_code)
             raise LxnsError(
-                f"Failed to fetch LXNS bests for {friend_code!r} (HTTP {resp.status_code}): "
-                "check friend code, token, or privacy settings"
+                f"Failed to fetch LXNS bests for {target} (HTTP {resp.status_code}): "
+                "check friend code, token/token_type, or privacy settings"
             )
         resp.raise_for_status()
         data = _unwrap_data(resp.json())
@@ -353,11 +466,12 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
         charts_by_source_id: dict[str, list[CanonicalChart]] | None = None,
         **kwargs: Any,
     ) -> PlayerSnapshot:
-        """Fetch a peer's B50 snapshot from LXNS `/player/{friend_code}/bests`."""
+        """Fetch a peer's B50 snapshot from public `/api/v0/maimai/player/{friend_code}/bests`."""
         return await self.fetch_player_snapshot(
             account,
             charts_by_source_id=charts_by_source_id,
             fetch_full_scores=False,
+            _force_public_peer=True,
         )
 
     async def fetch_player_snapshot(
@@ -369,12 +483,22 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
         **kwargs: Any,
     ) -> PlayerSnapshot:
         """Fetch LXNS B50 and optionally merge full `/scores` records."""
-        friend_code = (account or self.friend_code or "").strip()
-        if not friend_code:
-            raise ValueError("LXNS friend_code must be provided.")
+        force_public_peer = bool(kwargs.get("_force_public_peer", False))
+        use_user_base = self.token_type == "personal" and not force_public_peer
+        include_auth = not (force_public_peer and self.token_type == "personal")
 
-        bests_data = await self._fetch_bests_raw(friend_code)
+        friend_code = (account or self.friend_code or "").strip()
+        if not use_user_base and not friend_code:
+            raise ValueError("LXNS friend_code must be provided.")
+        resolved_account = friend_code or "personal"
+
+        bests_data = await self._fetch_bests_raw(
+            friend_code,
+            use_user_base=use_user_base,
+            include_auth=include_auth,
+        )
         now = datetime.now(timezone.utc)
+        title_index = build_title_index(charts_by_source_id)
 
         by_uid: dict[str, CanonicalScore] = {}
         b15_uids: set[str] = set()
@@ -384,6 +508,7 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
             score = self._record_to_score(
                 rec,
                 charts_by_source_id=charts_by_source_id,
+                title_index=title_index,
                 is_b15_override=False,
                 in_b50=True,
                 synced_at=now,
@@ -396,6 +521,7 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
             score = self._record_to_score(
                 rec,
                 charts_by_source_id=charts_by_source_id,
+                title_index=title_index,
                 is_b15_override=True,
                 in_b50=True,
                 synced_at=now,
@@ -407,7 +533,8 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
 
         is_full_records = False
         if fetch_full_scores and self.api_token:
-            scores_resp = await self._get(f"/player/{friend_code}/scores")
+            scores_path = "/player/scores" if use_user_base else f"/player/{friend_code}/scores"
+            scores_resp = await self._get(scores_path, use_user_base=use_user_base)
             if scores_resp.status_code == 200:
                 raw_scores = _unwrap_data(scores_resp.json())
                 if isinstance(raw_scores, list):
@@ -416,6 +543,7 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
                         score = self._record_to_score(
                             rec,
                             charts_by_source_id=charts_by_source_id,
+                            title_index=title_index,
                             is_b15_override=None,
                             in_b50=False,
                             synced_at=now,
@@ -435,8 +563,8 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
                 scores_resp.raise_for_status()
 
         return _build_snapshot(
-            account_key=f"{self.name}:{friend_code}",
-            display_name=friend_code,
+            account_key=f"{self.name}:{resolved_account}",
+            display_name=resolved_account,
             scores=list(by_uid.values()),
             is_full_records=is_full_records,
         )
@@ -446,4 +574,5 @@ __all__ = [
     "DEFAULT_LXNS_BASE_URL",
     "LxnsAdapter",
     "LxnsError",
+    "build_title_index",
 ]

@@ -27,7 +27,7 @@ from maimai_recommender_mcp.adapters.base import (
     ScoreAdapter,
     StatsAdapter,
 )
-from maimai_recommender_mcp.data.rating import calc_chart_rating
+from maimai_recommender_mcp.data.rating import B15_SIZE, B35_SIZE, calc_chart_rating
 from maimai_recommender_mcp.schema import (
     CanonicalChart,
     CanonicalScore,
@@ -114,12 +114,12 @@ def _build_snapshot_from_records(
             (s for s in scores if not s.is_b15),
             key=lambda s: (s.official_rating, s.achievement),
             reverse=True,
-        )[:35]
+        )[:B35_SIZE]
         b15_sorted = sorted(
             (s for s in scores if s.is_b15),
             key=lambda s: (s.official_rating, s.achievement),
             reverse=True,
-        )[:15]
+        )[:B15_SIZE]
         b35_uids = [s.chart_uid for s in b35_sorted]
         b15_uids = [s.chart_uid for s in b15_sorted]
         b50_set = set(b35_uids) | set(b15_uids)
@@ -132,12 +132,12 @@ def _build_snapshot_from_records(
             (s for s in scores if s.in_b50 and not s.is_b15),
             key=lambda s: (s.official_rating, s.achievement),
             reverse=True,
-        )[:35]
+        )[:B35_SIZE]
         b15_sorted = sorted(
             (s for s in scores if s.in_b50 and s.is_b15),
             key=lambda s: (s.official_rating, s.achievement),
             reverse=True,
-        )[:15]
+        )[:B15_SIZE]
         b35_uids = [s.chart_uid for s in b35_sorted]
         b15_uids = [s.chart_uid for s in b15_sorted]
 
@@ -235,7 +235,8 @@ class DivingFishAdapter(CatalogAdapter, StatsAdapter, ScoreAdapter):
         skipped_utage = 0
 
         for song in songs:
-            if not include_utage and is_utage_song(song):
+            song_is_utage = is_utage_song(song)
+            if not include_utage and song_is_utage:
                 skipped_utage += 1
                 continue
 
@@ -289,6 +290,7 @@ class DivingFishAdapter(CatalogAdapter, StatsAdapter, ScoreAdapter):
                         version=version,
                         charter=charter,
                         level_label=level_label,
+                        is_utage=song_is_utage,
                     )
                 )
 
@@ -508,14 +510,29 @@ class DivingFishAdapter(CatalogAdapter, StatsAdapter, ScoreAdapter):
         *,
         charts_by_source_id: dict[str, list[CanonicalChart]] | None = None,
         import_token: str | None = None,
-        use_full_records: bool = True,
+        use_full_records: bool | None = None,
         **kwargs: Any,
     ) -> PlayerSnapshot:
         """Fetch full historical records with `Import-Token` or fall back to public B50."""
-        username = (account or self.username or "").strip()
+        req_user = (account or "").strip()
+        default_user = (self.username or "").strip()
+        username = req_user or default_user
         token = (import_token or self.import_token or "").strip()
 
-        if use_full_records and token:
+        if use_full_records is None:
+            if not token:
+                should_use_full = False
+            elif req_user and default_user and req_user.casefold() != default_user.casefold():
+                # Never send the default owner's private Import-Token when querying another user.
+                should_use_full = False
+            elif req_user and not default_user:
+                should_use_full = False
+            else:
+                should_use_full = True
+        else:
+            should_use_full = bool(use_full_records and token)
+
+        if should_use_full:
             resp = await self._request(
                 "GET",
                 "/player/records",

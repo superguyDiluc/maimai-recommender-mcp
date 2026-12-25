@@ -1076,3 +1076,162 @@ async def test_catalog_merger_dxrating_502_on_initial_sync_does_not_abort() -> N
         assert "DXRATING_DATA_URL" in result.tags_warning
         assert store.get_chart("10030:dx:3") is not None
         assert store.get_cache_meta(CACHE_KEY_DXRATING_TAGS) is None
+
+
+async def test_catalog_merger_concurrent_dist_lxns_aliases_and_removed_charts() -> None:
+    import asyncio
+
+    from maimai_recommender_mcp.data.merger import CACHE_KEY_LXNS_ALIASES
+
+    both_entered = asyncio.Event()
+    entered_count = 0
+
+    async def barrier() -> None:
+        nonlocal entered_count
+        entered_count += 1
+        if entered_count >= 2:
+            both_entered.set()
+        await asyncio.wait_for(both_entered.wait(), timeout=2.0)
+
+    class ConcurrentDF(DivingFishAdapter):
+        def __init__(self, songs_seq: list[list[dict[str, Any]]]) -> None:
+            super().__init__()
+            self._songs_seq = songs_seq
+            self._call = 0
+
+        async def fetch_catalog(self, *, etag: str | None = None, include_utage: bool = False) -> Any:
+            if self._call == 0:
+                await barrier()
+            songs = self._songs_seq[self._call]
+            self._call += 1
+            charts, _ = self.parse_catalog(songs, include_utage=include_utage)
+            return charts, f'"cat-{self._call}"'
+
+        async def fetch_stats(self, *, etag: str | None = None) -> Any:
+            if etag is None:
+                await barrier()
+                return self.parse_stats(_sample_chart_stats()), '"st-1"'
+            return None
+
+    class StubDX(DXRatingAdapter):
+        async def fetch_tags(self, *, etag: str | None = None) -> Any:
+            if etag is None:
+                return self.parse_dxdata(_sample_dxdata()), '"dx-1"'
+            return None
+
+    class StubLXNS(LxnsAdapter):
+        async def fetch_aliases(self, *, etag: str | None = None) -> Any:
+            if etag is None:
+                return {"8": ["真爱歌"], "30": ["猫日和", "白日猫"]}, '"al-1"'
+            return None
+
+    full_songs = _sample_music_data()
+    trimmed_songs = [s for s in full_songs if s["id"] != "10008"]
+
+    with SQLiteStore(":memory:") as store:
+        merger = CatalogMerger(
+            store,
+            ConcurrentDF([full_songs, trimmed_songs]),
+            StubDX(),
+            lxns=StubLXNS(),
+            enable_lxns_aliases=True,
+        )
+
+        r1 = await merger.sync()
+        assert r1.catalog_status == "updated"
+        assert r1.stats_status == "updated"
+        assert r1.tags_status == "updated"
+        assert r1.aliases_status == "updated"
+        assert r1.removed_charts_count == 0
+        assert entered_count >= 2  # proves true concurrency via asyncio.gather
+
+        c8 = store.get_chart("8:sd:3")
+        assert c8 is not None
+        assert "真爱歌" in c8.aliases
+        assert c8.dist is not None and len(c8.dist) == 14
+
+        c10030 = store.get_chart("10030:dx:3")
+        assert c10030 is not None
+        assert c10030.aliases == ["猫日和", "nekobiyori", "白日猫"]
+        assert c10030.dist is not None and len(c10030.dist) == 14
+
+        # Second sync drops song 10008 (4 diffs) while stats/tags/aliases hit 304 -> dist & aliases preserved!
+        for key, etag in (
+            (CACHE_KEY_DF_CATALOG, '"cat-1"'),
+            (CACHE_KEY_DF_STATS, '"st-1"'),
+            (CACHE_KEY_DXRATING_TAGS, '"dx-1"'),
+            (CACHE_KEY_LXNS_ALIASES, '"al-1"'),
+        ):
+            store.set_cache_meta(key, etag=etag, ttl_sec=0, updated_at=0.0)
+
+        r2 = await merger.sync()
+        assert r2.catalog_status == "updated"
+        assert r2.stats_status == "not_modified"
+        assert r2.tags_status == "not_modified"
+        assert r2.aliases_status == "not_modified"
+        assert r2.removed_charts_count == 4
+        assert r2.total_charts == 8
+        assert len(store.get_charts()) == 8
+        assert len(store.get_charts(include_removed=True)) == 12
+        removed = store.get_chart("10008:dx:3")
+        assert removed is not None and removed.is_removed is True
+        c10030_after = store.get_chart("10030:dx:3")
+        assert c10030_after is not None
+        assert c10030_after.dist is not None and len(c10030_after.dist) == 14
+        assert "白日猫" in c10030_after.aliases
+
+
+@respx.mock
+async def test_catalog_merger_lxns_aliases_failure_degrades_gracefully() -> None:
+    respx.get(f"{DF_BASE_URL}/music_data").mock(
+        return_value=httpx.Response(200, json=_sample_music_data(), headers={"ETag": '"cat-v1"'})
+    )
+    respx.get(f"{DF_BASE_URL}/chart_stats").mock(
+        return_value=httpx.Response(200, json=_sample_chart_stats(), headers={"ETag": '"st-v1"'})
+    )
+    respx.get(DEFAULT_DXDATA_URL).mock(
+        return_value=httpx.Response(200, json=_sample_dxdata(), headers={"ETag": '"dx-v1"'})
+    )
+    respx.get(f"{DEFAULT_LXNS_BASE_URL}/alias/list").mock(
+        return_value=httpx.Response(502, text="bad gateway")
+    )
+
+    with SQLiteStore(":memory:") as store:
+        merger = CatalogMerger(
+            store,
+            DivingFishAdapter(),
+            DXRatingAdapter(),
+            lxns=LxnsAdapter(),
+            enable_lxns_aliases=True,
+        )
+        result = await merger.sync()
+        assert result.catalog_status == "updated"
+        assert result.stats_status == "updated"
+        assert result.tags_status == "updated"
+        assert result.aliases_status == "failed_fallback"
+        assert result.aliases_warning is not None
+        assert "LXNS" in result.aliases_warning
+
+
+def test_build_source_id_index_all_keys_and_utage_flag() -> None:
+    chart = CanonicalChart(
+        chart_uid="8:sd:3",
+        title="True Love Song",
+        chart_type="sd",
+        level_index=3,
+        ds=12.4,
+        notes=ChartNotes(tap=200, hold=10, slide=10, break_=5),
+        source_ids={"diving_fish": "8", "lxns": "8", "future_v2": "fv2-88"},
+    )
+    idx = build_source_id_index([chart])
+    assert len(idx["8"]) == 1  # deduplicated
+    assert idx["fv2-88"] == [chart]
+
+    charts_with_utage, skipped = DivingFishAdapter().parse_catalog(
+        _sample_music_data(), include_utage=True
+    )
+    assert skipped == 0
+    by_uid = {c.chart_uid: c for c in charts_with_utage}
+    assert by_uid["100001:dx:0"].is_utage is True
+    assert by_uid["99999:dx:0"].is_utage is True
+    assert by_uid["8:sd:3"].is_utage is False
