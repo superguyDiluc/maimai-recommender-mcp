@@ -20,9 +20,13 @@ from typing import Literal
 from maimai_recommender_mcp.data.rating import calc_target_gains
 from maimai_recommender_mcp.engine.peer_b50 import PeerFreqItem
 from maimai_recommender_mcp.engine.talent_tree import (
+    B15_SIZE,
+    B35_SIZE,
     PlayerTalentProfile,
     TalentTreeEngine,
+    format_slot_fill_notice,
     is_utage_chart,
+    split_b50_scores,
 )
 from maimai_recommender_mcp.schema import (
     AggressionLevel,
@@ -209,11 +213,57 @@ class TierRecommenderEngine:
                 effective_min_cnt = max(0, int(prefs.custom_params["min_cnt"]))
 
         current_rating = snapshot.total_rating or profile.report.total_rating
+        b35_scores, b15_scores = split_b50_scores(snapshot, charts_by_uid)
+        b35_count = len(b35_scores)
+        b15_count = len(b15_scores)
+        b35_empty_slots = max(0, B35_SIZE - b35_count)
+        b15_empty_slots = max(0, B15_SIZE - b15_count)
+
+        # Never downgrade floor to 0 when a pool has empty slots.
         b35_floor = snapshot.b35_floor or profile.report.b35_floor
         b15_floor = snapshot.b15_floor or profile.report.b15_floor
-        if pool == "b15":
+
+        # R-05: `pool="auto"` floor-priority selection so B35's larger catalog cannot crowd out B15.
+        effective_pool: PoolType
+        balanced_fair_split = False
+        auto_pool_note: str | None = None
+        if pool == "auto":
+            if b35_floor > 0 and b15_floor > 0:
+                if b15_floor < b35_floor - 2:
+                    effective_pool = "b15"
+                    auto_pool_note = (
+                        f"`pool=\"auto\"` 检测到 B15 地板（{b15_floor}）低于 B35 地板（{b35_floor}）"
+                        "超过 2 分，已自动优先推送 **B15** 新歌池。"
+                    )
+                elif b35_floor < b15_floor - 2:
+                    effective_pool = "b35"
+                    auto_pool_note = (
+                        f"`pool=\"auto\"` 检测到 B35 地板（{b35_floor}）低于 B15 地板（{b15_floor}）"
+                        "超过 2 分，已自动优先推送 **B35** 旧歌池。"
+                    )
+                else:
+                    effective_pool = "all"
+                    balanced_fair_split = True
+                    auto_pool_note = (
+                        f"`pool=\"auto\"` 检测到双池地板均衡（B35 {b35_floor} vs B15 {b15_floor}，差值 ≤ 2 分），"
+                        "已在各档位内为 B15 预留名额，防止旧歌数量淹没新歌。"
+                    )
+            elif b15_empty_slots > 0 and b35_empty_slots == 0:
+                effective_pool = "b15"
+                auto_pool_note = "`pool=\"auto\"` 检测到 B15 仍有空槽且 B35 已满，已优先推送 **B15**。"
+            elif b35_empty_slots > 0 and b15_empty_slots == 0:
+                effective_pool = "b35"
+                auto_pool_note = "`pool=\"auto\"` 检测到 B35 仍有空槽且 B15 已满，已优先推送 **B35**。"
+            else:
+                effective_pool = "all"
+                balanced_fair_split = True
+                auto_pool_note = "`pool=\"auto\"` 未检测到单池明显落后，已启用双池均衡名额分配。"
+        else:
+            effective_pool = pool
+
+        if effective_pool == "b15":
             anchor_floor = b15_floor or b35_floor
-        elif pool == "b35":
+        elif effective_pool == "b35":
             anchor_floor = b35_floor or b15_floor
         else:
             anchor_floor = min(b35_floor, b15_floor) if (b35_floor and b15_floor) else (b35_floor or b15_floor)
@@ -270,9 +320,9 @@ class TierRecommenderEngine:
             for chart in charts_by_tier[tier_ds]:
                 if chart.cnt < effective_min_cnt:
                     continue
-                if pool == "b15" and not chart.is_new:
+                if effective_pool == "b15" and not chart.is_new:
                     continue
-                if pool == "b35" and chart.is_new:
+                if effective_pool == "b35" and chart.is_new:
                     continue
                 if self._is_blocked_chart(chart, blocked_charts):
                     continue
@@ -306,7 +356,7 @@ class TierRecommenderEngine:
                 pdiff = self.talent_engine.personal_diff(chart, profile)
 
                 if focus == "anti_weakness":
-                    hits_weakness = bool(pdiff.matched_weaknesses) or pdiff.personal_bias < -0.02
+                    hits_weakness = bool(pdiff.matched_weaknesses) or pdiff.bias_user < -0.02
                     if not hits_weakness:
                         continue
                     # Avoid harsh underrated traps when practicing weaknesses.
@@ -361,21 +411,34 @@ class TierRecommenderEngine:
             # ----------------------------------------------------------
             # Step B: L1 Recall by high-rank rate + optional peer boost
             # ----------------------------------------------------------
-            eligible.sort(
-                key=lambda pair: (
-                    pair[0].sssp_rate if pair[0].sssp_rate is not None else -1.0,
-                    pair[0].sss_rate if pair[0].sss_rate is not None else -1.0,
-                    pair[0].cnt,
-                ),
-                reverse=True,
+            sort_key_recall = lambda pair: (
+                pair[0].sssp_rate if pair[0].sssp_rate is not None else -1.0,
+                pair[0].sss_rate if pair[0].sss_rate is not None else -1.0,
+                pair[0].cnt,
             )
-            recalled = list(eligible[:effective_recall])
+            eligible.sort(key=sort_key_recall, reverse=True)
+            if balanced_fair_split:
+                b15_eligible = [p for p in eligible if p[0].is_new]
+                b35_eligible = [p for p in eligible if not p[0].is_new]
+                if b15_eligible and b35_eligible:
+                    b15_quota = min(len(b15_eligible), max(2, effective_recall // 3))
+                    b35_quota = min(len(b35_eligible), max(0, effective_recall - b15_quota))
+                    recalled = list(b15_eligible[:b15_quota]) + list(b35_eligible[:b35_quota])
+                    if len(recalled) < effective_recall:
+                        used = {c.chart_uid for c, _ in recalled}
+                        rest = [p for p in eligible if p[0].chart_uid not in used]
+                        recalled.extend(rest[: effective_recall - len(recalled)])
+                else:
+                    recalled = list(eligible[:effective_recall])
+            else:
+                recalled = list(eligible[:effective_recall])
+
             recalled_uids = {c.chart_uid for c, _ in recalled}
             # Promote peer high-frequency hits into the recall pool if not already recalled.
             if peer_freq_map:
                 peer_extras = [
                     pair
-                    for pair in eligible[effective_recall:]
+                    for pair in eligible
                     if pair[1].peer_freq is not None and pair[0].chart_uid not in recalled_uids
                 ]
                 peer_extras.sort(key=lambda pair: pair[1].peer_freq or 0.0, reverse=True)
@@ -386,26 +449,39 @@ class TierRecommenderEngine:
             # ----------------------------------------------------------
             if focus == "anti_weakness":
                 # Keep weakness-training charts ordered by friendliest global `fit_diff`.
-                recalled.sort(
-                    key=lambda pair: (
-                        pair[1].fit_diff if pair[1].fit_diff is not None else pair[1].ds,
-                        -(pair[1].sssp_rate or -1.0),
-                        -(pair[1].sss_rate or -1.0),
-                        -pair[1].cnt,
-                    )
+                rerank_key = lambda pair: (
+                    pair[1].fit_diff if pair[1].fit_diff is not None else pair[1].ds,
+                    -(pair[1].sssp_rate or -1.0),
+                    -(pair[1].sss_rate or -1.0),
+                    -pair[1].cnt,
                 )
             else:
                 # Default: sort ascending by `personal_diff` (strengths float up, weaknesses sink).
-                recalled.sort(
-                    key=lambda pair: (
-                        pair[1].personal_diff,
-                        -(pair[1].sssp_rate or -1.0),
-                        -(pair[1].sss_rate or -1.0),
-                        -pair[1].cnt,
-                    )
+                rerank_key = lambda pair: (
+                    pair[1].personal_diff,
+                    -(pair[1].sssp_rate or -1.0),
+                    -(pair[1].sss_rate or -1.0),
+                    -pair[1].cnt,
                 )
+            recalled.sort(key=rerank_key)
 
-            selected = [rec for _chart, rec in recalled[:per_tier_limit]]
+            if balanced_fair_split and per_tier_limit >= 2:
+                b15_rec = [p for p in recalled if p[0].is_new]
+                b35_rec = [p for p in recalled if not p[0].is_new]
+                if b15_rec and b35_rec:
+                    b15_keep = min(len(b15_rec), max(1, round(per_tier_limit * 0.4)))
+                    b35_keep = min(len(b35_rec), max(1, per_tier_limit - b15_keep))
+                    chosen_pairs = b15_rec[:b15_keep] + b35_rec[:b35_keep]
+                    if len(chosen_pairs) < per_tier_limit:
+                        used_uids = {c.chart_uid for c, _ in chosen_pairs}
+                        extras = [p for p in recalled if p[0].chart_uid not in used_uids]
+                        chosen_pairs.extend(extras[: per_tier_limit - len(chosen_pairs)])
+                    chosen_pairs.sort(key=rerank_key)
+                    selected = [rec for _chart, rec in chosen_pairs]
+                else:
+                    selected = [rec for _chart, rec in recalled[:per_tier_limit]]
+            else:
+                selected = [rec for _chart, rec in recalled[:per_tier_limit]]
             role = self._assign_tier_role(
                 tier_ds, resolved_low, resolved_high, profile.report.top15_avg_ds
             )
@@ -420,7 +496,18 @@ class TierRecommenderEngine:
             )
             total_recs += len(selected)
 
+        slot_fill_notice = format_slot_fill_notice(
+            b35_count=b35_count,
+            b15_count=b15_count,
+            b35_floor=b35_floor,
+            b15_floor=b15_floor,
+            current_rating=current_rating,
+            target_rating=goal_rating,
+        )
+
         notes: list[str] = []
+        if auto_pool_note:
+            notes.append(auto_pool_note)
         if focus == "patch":
             notes.append("临门一脚补分榜：仅保留 99.0%–100.4999% 且再推能产生真实净涨分的谱面。")
         elif focus == "anti_weakness":
@@ -439,9 +526,15 @@ class TierRecommenderEngine:
             stage_notice=stage_notice,
             b35_floor=b35_floor,
             b15_floor=b15_floor,
+            b35_count=b35_count,
+            b15_count=b15_count,
+            b35_empty_slots=b35_empty_slots,
+            b15_empty_slots=b15_empty_slots,
             ds_min=resolved_low,
             ds_max=resolved_high,
             pool=pool,
+            effective_pool=effective_pool,
+            slot_fill_notice=slot_fill_notice,
             tiers=tiers,
             total_recommendations=total_recs,
             notes=notes,
@@ -464,12 +557,21 @@ class TierRecommenderEngine:
 def format_tier_report_markdown(report: TierRecommendationReport) -> str:
     """Format a `TierRecommendationReport` into clean markdown matching plan v1.4."""
     lines: list[str] = []
+    eff_pool = report.effective_pool or report.pool
+    pool_str = (
+        f"auto→{eff_pool.upper()}"
+        if report.pool == "auto" and report.effective_pool
+        else eff_pool.upper()
+    )
     header = (
         f"**当前 Rating：{report.current_rating} ｜ "
         f"B35 地板：{report.b35_floor} / B15 地板：{report.b15_floor} ｜ "
+        f"推送池：`{pool_str}` ｜ "
         f"推荐区间：`{report.ds_min:.1f} ~ {report.ds_max:.1f}`**"
     )
     lines.append(header)
+    if report.slot_fill_notice:
+        lines.append(f"> {report.slot_fill_notice}")
     if report.stage_notice:
         lines.append(f"> {report.stage_notice}")
     for note in report.notes:

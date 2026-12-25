@@ -1,4 +1,4 @@
-"""Circular 6-axis talent tree radar chart renderer (pure SVG + optional PNG).
+"""Circular N-axis (default 7-axis) talent tree radar chart renderer (pure SVG + optional PNG).
 
 Rendering hierarchy:
 - `render_talent_radar_svg(report)`: zero-dependency, pure-Python valid SVG string.
@@ -213,7 +213,8 @@ def _build_meta_summary(report: TalentTreeReport) -> str:
     if report.avg_fit_diff is not None and math.isfinite(report.avg_fit_diff):
         parts.append(f"均拟合 {report.avg_fit_diff:.2f}")
     if not parts:
-        return "6 维共有属性画像 · 拟合定数偏移参考"
+        dim_count = len(report.dimensions)
+        return f"{dim_count} 维共有属性画像 · 拟合定数偏移参考" if dim_count > 0 else "个人天赋树 · 拟合定数偏移参考"
     return " · ".join(parts)
 
 
@@ -302,7 +303,7 @@ def _label_geometry(
     cos_a = math.cos(angle)
     sin_a = math.sin(angle)
     side_pad = 24.0 if dim_count <= 6 else 20.0
-    line_gap = 18.0 if dim_count <= 6 else 15.0
+    line_gap = 18.0 if dim_count <= 6 else 17.0
 
     if abs(cos_a) < 0.22:
         anchor = "middle"
@@ -323,6 +324,21 @@ def _label_geometry(
     lx = cx + cos_a * (radius + side_pad)
     mid_y = cy + sin_a * (radius + side_pad)
     return lx, mid_y - 4.0, mid_y + (line_gap - 4.0), anchor
+
+
+def _format_axis_label(raw_label: str, max_units: float, *, compact: bool = False) -> str:
+    """Display compact axis label, dropping parenthetical suffix cleanly when compact or too wide."""
+    cleaned = _clean_text(raw_label).strip()
+    if compact:
+        shortened = re.sub(r"\s*[（(][^()（）]*[）)]\s*$", "", cleaned).strip()
+        if shortened:
+            cleaned = shortened
+    if _visual_units(cleaned) <= max_units:
+        return cleaned
+    shortened = re.sub(r"\s*[（(][^()（）]*[）)]\s*$", "", cleaned).strip()
+    if shortened and _visual_units(shortened) <= max_units:
+        return shortened
+    return _truncate_visual(shortened or cleaned, max_units)
 
 
 def _format_score(score: float) -> str:
@@ -423,11 +439,12 @@ def render_talent_radar_svg(report: TalentTreeReport) -> str:
     ]
 
     # Header: eyebrow + account + rating pill.
+    header_title = f"MAIMAI DX · 个人天赋树 {dim_count} 维能力画像"
     parts.extend(
         [
             '<circle cx="34" cy="34" r="3.5" fill="#22d3ee"/>',
             '<text x="44" y="38" fill="#7dd3fc" font-size="11" font-weight="600" '
-            'letter-spacing="0.8">MAIMAI DX · 个人天赋树 6 维能力画像</text>',
+            f'letter-spacing="0.8">{_esc(header_title)}</text>',
         ]
     )
 
@@ -533,7 +550,7 @@ def render_talent_radar_svg(report: TalentTreeReport) -> str:
                 f'<text x="{RADAR_CX:.1f}" y="{RADAR_CY + 24:.1f}" text-anchor="middle" '
                 f'fill="{COLOR_TEXT_SECONDARY}" font-size="14" font-weight="600">暂无维度数据</text>',
                 f'<text x="{RADAR_CX:.1f}" y="{RADAR_CY + 44:.1f}" text-anchor="middle" '
-                f'fill="{COLOR_TEXT_MUTED}" font-size="11.5">同步成绩后自动生成 6 维能力画像</text>',
+                f'fill="{COLOR_TEXT_MUTED}" font-size="11.5">同步成绩后自动生成多维能力画像</text>',
             ]
         )
     else:
@@ -589,8 +606,8 @@ def render_talent_radar_svg(report: TalentTreeReport) -> str:
         # Axis labels: dimension name on line 1, score + personal_diff bias on line 2.
         for idx, (_, _, angle, dim) in enumerate(vertices):
             lx, y1, y2, anchor = _label_geometry(RADAR_CX, RADAR_CY, radius, angle, dim_count)
-            max_label_units = 9.5 if dim_count <= 6 else 6.8
-            name = _truncate_visual(dim.label or dim.key, max_label_units)
+            max_label_units = 9.5 if dim_count <= 6 else 8.2
+            name = _format_axis_label(dim.label or dim.key, max_label_units, compact=(dim_count >= 7))
             score_text = _format_score(dim.score)
             diff_str, diff_color, _ = _format_personal_diff_offset(dim.bias)
             parts.extend(
@@ -768,7 +785,7 @@ def _render_png_with_pillow(report: TalentTreeReport) -> bytes | None:
     )
     draw.text(
         (44 * scale, 28 * scale),
-        "MAIMAI DX · 个人天赋树 6 维能力画像",
+        f"MAIMAI DX · 个人天赋树 {dim_count} 维能力画像",
         font=f_eyebrow,
         fill=(125, 211, 252, 255),
     )
@@ -948,8 +965,8 @@ def _render_png_with_pillow(report: TalentTreeReport) -> bytes | None:
 
             lx, y1, y2, anchor = _label_geometry(RADAR_CX, RADAR_CY, base_radius, angle, dim_count)
             pil_anchor_h = {"middle": "m", "start": "l", "end": "r"}[anchor]
-            max_label_units = 9.5 if dim_count <= 6 else 6.8
-            name = _truncate_visual(dim.label or dim.key, max_label_units)
+            max_label_units = 9.5 if dim_count <= 6 else 8.2
+            name = _format_axis_label(dim.label or dim.key, max_label_units, compact=(dim_count >= 7))
             draw.text(
                 (lx * scale, y1 * scale),
                 name,

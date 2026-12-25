@@ -86,8 +86,9 @@ def test_render_6d_svg_structure_and_content() -> None:
     pts = polygons[0].attrib["points"].split()
     assert len(pts) == 6
 
-    # Header & B35/B15 summary.
+    # Header & dynamic title & B35/B15 summary.
     assert "player_alpha" in svg
+    assert "个人天赋树 6 维能力画像" in svg
     assert "Rating 14520" in svg
     assert "B35" in svg and "10164" in svg and "地板 288" in svg
     assert "B15" in svg and "4356" in svg and "地板 284" in svg
@@ -163,6 +164,63 @@ def test_edge_case_variable_dimension_counts(count: int) -> None:
 
     for i in range(count):
         assert f"维度{i}" in svg
+    assert f"个人天赋树 {count} 维能力画像" in svg
+
+
+def test_7d_plan_a_radar_geometry_and_png_rendering() -> None:
+    dims = [
+        TalentDimension(key="tap", label="点击底力 (Tap)", score=72.0, bias=0.20, sample_count=20),
+        TalentDimension(key="slide", label="星星滑键 (Slide)", score=81.0, bias=0.31, sample_count=25),
+        TalentDimension(key="hold_touch", label="长条触控 (Hold/Touch)", score=54.0, bias=0.05, sample_count=18),
+        TalentDimension(key="break", label="绝赞密度 (Break)", score=44.0, bias=-0.08, sample_count=15),
+        TalentDimension(key="notes", label="耐力物量 (Notes)", score=49.0, bias=-0.01, sample_count=22),
+        TalentDimension(key="bpm_fast", label="高速爆发 (Fast BPM)", score=68.0, bias=0.18, sample_count=19),
+        TalentDimension(key="bpm_slow_mid", label="低中速控准 (Slow/Mid BPM)", score=41.0, bias=-0.12, sample_count=21),
+    ]
+    report = _sample_6d_report(dimensions=dims, strengths=["星星", "高速爆发"], weaknesses=["低中速控准"])
+    svg = render_talent_radar_svg(report)
+    root = _parse_svg(svg)
+
+    assert "个人天赋树 7 维能力画像" in svg
+    assert "6 维" not in svg
+    polygons = root.findall(".//svg:polygon", SVG_NS)
+    assert len(polygons) == 1
+    assert len(polygons[0].attrib["points"].split()) == 7
+
+    # All 7 axis names render cleanly without parenthetical ellipsis clipping.
+    for short in ("点击底力", "星星滑键", "长条触控", "绝赞密度", "耐力物量", "高速爆发", "低中速控准"):
+        assert short in svg
+
+    # Verify all 7 axis label coordinates (above footer divider y=536) stay inside bounds without overlap.
+    axis_texts = [
+        el
+        for el in root.findall(".//svg:text", SVG_NS)
+        if float(el.attrib.get("y", 999)) < 530.0
+        and (el.text or "").strip() in ("点击底力", "星星滑键", "长条触控", "绝赞密度", "耐力物量", "高速爆发", "低中速控准")
+    ]
+    assert len(axis_texts) == 7
+    boxes: list[tuple[float, float, float, float]] = []
+    for el in axis_texts:
+        x = float(el.attrib["x"])
+        y = float(el.attrib["y"])
+        fs = float(el.attrib["font-size"])
+        anchor = el.attrib.get("text-anchor", "start")
+        w = _visual_units(el.text or "") * fs
+        x0 = x - w / 2 if anchor == "middle" else (x - w if anchor == "end" else x)
+        x1 = x0 + w
+        y0 = y - fs
+        y1 = y + 18.0  # reserve line 2 below label
+        assert x0 >= 12.0 and x1 <= 708.0, f"Label {el.text} out of X bounds: ({x0}, {x1})"
+        assert y0 >= 108.0 and y1 <= 534.0, f"Label {el.text} out of Y bounds: ({y0}, {y1})"
+        for bx0, by0, bx1, by1 in boxes:
+            overlaps = not (x1 <= bx0 or bx1 <= x0 or y1 <= by0 or by1 <= y0)
+            assert not overlaps, f"Label {el.text} overlaps another axis label"
+        boxes.append((x0, y0, x1, y1))
+
+    # PNG rendering (when Pillow/cairosvg installed) succeeds cleanly for 7 axes.
+    png = render_talent_radar_png(report)
+    if png is not None:
+        assert png.startswith(b"\x89PNG\r\n\x1a\n")
 
 
 def test_edge_case_extreme_scores_and_biases() -> None:

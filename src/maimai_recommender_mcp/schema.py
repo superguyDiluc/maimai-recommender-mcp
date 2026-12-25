@@ -196,7 +196,7 @@ class RatingGainTarget(BaseModel):
 
 
 class TalentDimension(BaseModel):
-    """One axis of the 6-dimension core talent tree."""
+    """One axis of the player core talent tree."""
 
     key: str
     label: str
@@ -217,6 +217,12 @@ class TalentTreeReport(BaseModel):
     b15_rating: int = 0
     b35_floor: int = 0
     b15_floor: int = 0
+    b35_count: int = Field(default=0, ge=0)
+    b15_count: int = Field(default=0, ge=0)
+    b35_empty_slots: int = Field(default=0, ge=0)
+    b15_empty_slots: int = Field(default=0, ge=0)
+    effective_pool: PoolType | None = None
+    slot_fill_notice: str | None = None
     b35_median: float = 0.0
     b15_median: float = 0.0
     top15_avg_ds: float = 0.0
@@ -284,9 +290,15 @@ class TierRecommendationReport(BaseModel):
     stage_notice: str | None = None
     b35_floor: int = 0
     b15_floor: int = 0
+    b35_count: int = Field(default=0, ge=0)
+    b15_count: int = Field(default=0, ge=0)
+    b35_empty_slots: int = Field(default=0, ge=0)
+    b15_empty_slots: int = Field(default=0, ge=0)
     ds_min: float
     ds_max: float
     pool: PoolType = "auto"
+    effective_pool: PoolType | None = None
+    slot_fill_notice: str | None = None
     tiers: list[DsTierGroup] = Field(default_factory=list)
     total_recommendations: int = 0
     notes: list[str] = Field(default_factory=list)
