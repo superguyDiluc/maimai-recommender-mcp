@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from datetime import datetime, timezone
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
@@ -36,6 +36,9 @@ from maimai_recommender_mcp.schema import (
     PlayerSnapshot,
     make_chart_uid,
 )
+
+if TYPE_CHECKING:
+    from maimai_recommender_mcp.net.router import SmartHttpRouter
 
 DEFAULT_BASE_URL = "https://www.diving-fish.com/api/maimaidxprober"
 UTAGE_GENRE = "宴会場"
@@ -189,12 +192,14 @@ class DivingFishAdapter(CatalogAdapter, StatsAdapter, ScoreAdapter):
         base_url: str = DEFAULT_BASE_URL,
         timeout: float = 30.0,
         client: httpx.AsyncClient | None = None,
+        router: SmartHttpRouter | None = None,
     ) -> None:
         self.username = username
         self.import_token = import_token
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._client = client
+        self._router = router
         self.last_skipped_utage_count: int = 0
 
     async def _request(
@@ -206,6 +211,14 @@ class DivingFishAdapter(CatalogAdapter, StatsAdapter, ScoreAdapter):
         json_body: dict[str, Any] | None = None,
     ) -> httpx.Response:
         url = f"{self.base_url}/{path.lstrip('/')}"
+        if self._router is not None:
+            return await self._router.request(
+                method,
+                url,
+                route="domestic",
+                headers=headers,
+                json=json_body,
+            )
         if self._client is not None:
             return await self._client.request(method, url, headers=headers, json=json_body)
         async with httpx.AsyncClient(timeout=self.timeout) as client:

@@ -7,16 +7,24 @@ and preserves previously merged stats/tags when only one source refreshes.
 
 from __future__ import annotations
 
+import logging
 from collections.abc import Sequence
 from typing import Literal
 
+import httpx
 from pydantic import BaseModel
 
 from maimai_recommender_mcp.adapters.base import ChartStatsPayload, ChartTagsPayload
 from maimai_recommender_mcp.adapters.diving_fish import DivingFishAdapter
-from maimai_recommender_mcp.adapters.dxrating import DXRatingAdapter, normalize_title
+from maimai_recommender_mcp.adapters.dxrating import (
+    DXRatingAdapter,
+    DXRatingError,
+    normalize_title,
+)
 from maimai_recommender_mcp.data.store import SQLiteStore
 from maimai_recommender_mcp.schema import CanonicalChart, ChartType
+
+logger = logging.getLogger(__name__)
 
 CACHE_KEY_DF_CATALOG = "diving_fish:music_data"
 CACHE_KEY_DF_STATS = "diving_fish:chart_stats"
@@ -26,7 +34,26 @@ DEFAULT_CATALOG_TTL_SEC = 86400  # 24h
 DEFAULT_STATS_TTL_SEC = 43200    # 12h
 DEFAULT_TAGS_TTL_SEC = 86400     # 24h
 
-SyncStatus = Literal["updated", "not_modified", "cached_fresh", "skipped"]
+SyncStatus = Literal["updated", "not_modified", "cached_fresh", "skipped", "failed_fallback"]
+
+
+def _format_dxrating_warning(exc: Exception) -> str:
+    if isinstance(exc, httpx.TimeoutException):
+        reason = "连接超时"
+    elif isinstance(exc, httpx.HTTPStatusError):
+        reason = f"返回 HTTP {exc.response.status_code}"
+    elif isinstance(exc, httpx.ProxyError):
+        reason = "代理连接失败"
+    elif isinstance(exc, httpx.ConnectError):
+        reason = "网络连接失败"
+    else:
+        detail = str(exc).strip() or type(exc).__name__
+        reason = f"同步异常（{detail}）"
+    return (
+        f"DXRating {reason}，已跳过社区标签同步（不影响核心曲库、成绩与推分；已保留本地现有标签）。"
+        "如需开启或修复，请在 .env 中配置 OVERSEAS_PROXY=http://127.0.0.1:7890 "
+        "（或 socks5://127.0.0.1:7897），也可通过 DXRATING_DATA_URL 指定镜像地址。"
+    )
 
 
 class CatalogSyncResult(BaseModel):
@@ -41,6 +68,7 @@ class CatalogSyncResult(BaseModel):
     catalog_status: SyncStatus = "cached_fresh"
     stats_status: SyncStatus = "skipped"
     tags_status: SyncStatus = "skipped"
+    tags_warning: str | None = None
 
 
 def build_source_id_index(
@@ -249,7 +277,8 @@ class CatalogMerger:
                     ttl_sec=self.stats_ttl_sec,
                 )
 
-        # 3. Community style tags & aliases (DXRating dxdata)
+        # 3. Community style tags & aliases (DXRating dxdata — resilient graceful fallback)
+        tags_warning: str | None = None
         if self.dxrating is None:
             tags_status: SyncStatus = "skipped"
         else:
@@ -258,24 +287,33 @@ class CatalogMerger:
                 tags_status = "cached_fresh"
             else:
                 etag = None if force_refresh else (tags_meta.etag if tags_meta else None)
-                tags_result = await self.dxrating.fetch_tags(etag=etag)
-                if tags_result is None:
-                    tags_status = "not_modified"
-                    self.store.set_cache_meta(
-                        CACHE_KEY_DXRATING_TAGS,
-                        etag=tags_meta.etag if tags_meta else None,
-                        ttl_sec=self.tags_ttl_sec,
+                try:
+                    tags_result = await self.dxrating.fetch_tags(etag=etag)
+                except (httpx.HTTPError, DXRatingError, OSError) as exc:
+                    tags_status = "failed_fallback"
+                    tags_warning = _format_dxrating_warning(exc)
+                    logger.warning(
+                        "DXRating tag sync failed (%s); preserving existing tags.",
+                        exc,
                     )
                 else:
-                    tag_payloads, new_etag = tags_result
-                    _merge_tags_into_charts(charts, tag_payloads)
-                    tags_status = "updated"
-                    dirty = True
-                    self.store.set_cache_meta(
-                        CACHE_KEY_DXRATING_TAGS,
-                        etag=new_etag,
-                        ttl_sec=self.tags_ttl_sec,
-                    )
+                    if tags_result is None:
+                        tags_status = "not_modified"
+                        self.store.set_cache_meta(
+                            CACHE_KEY_DXRATING_TAGS,
+                            etag=tags_meta.etag if tags_meta else None,
+                            ttl_sec=self.tags_ttl_sec,
+                        )
+                    else:
+                        tag_payloads, new_etag = tags_result
+                        _merge_tags_into_charts(charts, tag_payloads)
+                        tags_status = "updated"
+                        dirty = True
+                        self.store.set_cache_meta(
+                            CACHE_KEY_DXRATING_TAGS,
+                            etag=new_etag,
+                            ttl_sec=self.tags_ttl_sec,
+                        )
 
         if dirty and charts:
             self.store.upsert_charts(charts)
@@ -296,6 +334,7 @@ class CatalogMerger:
             catalog_status=catalog_status,
             stats_status=stats_status,
             tags_status=tags_status,
+            tags_warning=tags_warning,
         )
 
 

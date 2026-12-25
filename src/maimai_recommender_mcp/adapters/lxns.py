@@ -10,7 +10,7 @@ Supports:
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import httpx
 
@@ -25,6 +25,9 @@ from maimai_recommender_mcp.schema import (
     PlayerSnapshot,
     make_chart_uid,
 )
+
+if TYPE_CHECKING:
+    from maimai_recommender_mcp.net.router import SmartHttpRouter
 
 DEFAULT_LXNS_BASE_URL = "https://maimai.lxns.net/api/v0/maimai"
 UTAGE_GENRE = "宴会場"
@@ -167,6 +170,7 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
         base_url: str = DEFAULT_LXNS_BASE_URL,
         timeout: float = 30.0,
         client: httpx.AsyncClient | None = None,
+        router: SmartHttpRouter | None = None,
     ) -> None:
         self.friend_code = friend_code
         self.api_token = api_token
@@ -174,6 +178,7 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
         self.base_url = base_url.rstrip("/")
         self.timeout = timeout
         self._client = client
+        self._router = router
 
     def _auth_headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
         headers: dict[str, str] = {}
@@ -186,6 +191,13 @@ class LxnsAdapter(CatalogAdapter, ScoreAdapter):
     async def _get(self, path: str, *, extra_headers: dict[str, str] | None = None) -> httpx.Response:
         url = f"{self.base_url}/{path.lstrip('/')}"
         headers = self._auth_headers(extra_headers)
+        if self._router is not None:
+            return await self._router.request(
+                "GET",
+                url,
+                route="domestic",
+                headers=headers,
+            )
         if self._client is not None:
             return await self._client.get(url, headers=headers)
         async with httpx.AsyncClient(timeout=self.timeout) as client:

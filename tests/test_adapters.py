@@ -995,3 +995,84 @@ async def test_catalog_merger_empty_db_304_refetches() -> None:
         assert result.total_charts == 12
         assert len(cat_route.calls) == 2
         assert "If-None-Match" not in cat_route.calls[1].request.headers
+
+
+@respx.mock
+async def test_catalog_merger_dxrating_timeout_preserves_existing_tags() -> None:
+    respx.get(f"{DF_BASE_URL}/music_data").mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_music_data(), headers={"ETag": '"cat-v1"'}),
+            httpx.Response(200, json=_sample_music_data(), headers={"ETag": '"cat-v2"'}),
+        ]
+    )
+    respx.get(f"{DF_BASE_URL}/chart_stats").mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_chart_stats(), headers={"ETag": '"st-v1"'}),
+            httpx.Response(200, json=_sample_chart_stats(), headers={"ETag": '"st-v2"'}),
+        ]
+    )
+    respx.get(DEFAULT_DXDATA_URL).mock(
+        side_effect=[
+            httpx.Response(200, json=_sample_dxdata(), headers={"ETag": '"dx-v1"'}),
+            httpx.ReadTimeout("dxrating timed out"),
+        ]
+    )
+
+    with SQLiteStore(":memory:") as store:
+        merger = CatalogMerger(store, DivingFishAdapter(), DXRatingAdapter())
+        r1 = await merger.sync()
+        assert r1.tags_status == "updated"
+        assert r1.tags_warning is None
+        assert r1.tags_matched_charts == 3
+
+        # Expire all caches and fail DXRating with timeout
+        for key in (CACHE_KEY_DF_CATALOG, CACHE_KEY_DF_STATS, CACHE_KEY_DXRATING_TAGS):
+            store.set_cache_meta(key, etag='"old"', ttl_sec=0, updated_at=0.0)
+
+        r2 = await merger.sync()
+        assert r2.catalog_status == "updated"
+        assert r2.stats_status == "updated"
+        assert r2.tags_status == "failed_fallback"
+        assert r2.tags_warning is not None
+        assert "OVERSEAS_PROXY" in r2.tags_warning
+        assert "DXRATING_DATA_URL" in r2.tags_warning
+        assert r2.total_charts == 12
+        assert r2.stats_matched_charts == 2
+        assert r2.tags_matched_charts == 3
+
+        # Existing tags & aliases preserved, and cache_meta remains expired for retry
+        dx_mas = store.get_chart("10030:dx:3")
+        assert dx_mas is not None
+        assert dx_mas.tags == ["星星谱", "水"]
+        assert dx_mas.aliases == ["猫日和", "nekobiyori"]
+        assert store.is_cache_fresh(CACHE_KEY_DXRATING_TAGS) is False
+
+
+@respx.mock
+async def test_catalog_merger_dxrating_502_on_initial_sync_does_not_abort() -> None:
+    respx.get(f"{DF_BASE_URL}/music_data").mock(
+        return_value=httpx.Response(200, json=_sample_music_data(), headers={"ETag": '"cat-v1"'})
+    )
+    respx.get(f"{DF_BASE_URL}/chart_stats").mock(
+        return_value=httpx.Response(200, json=_sample_chart_stats(), headers={"ETag": '"st-v1"'})
+    )
+    respx.get(DEFAULT_DXDATA_URL).mock(
+        return_value=httpx.Response(502, text="bad gateway")
+    )
+
+    with SQLiteStore(":memory:") as store:
+        merger = CatalogMerger(store, DivingFishAdapter(), DXRatingAdapter())
+        result = await merger.sync()
+
+        assert result.catalog_status == "updated"
+        assert result.stats_status == "updated"
+        assert result.tags_status == "failed_fallback"
+        assert result.total_charts == 12
+        assert result.stats_matched_charts == 2
+        assert result.tags_matched_charts == 0
+        assert result.tags_warning is not None
+        assert "502" in result.tags_warning
+        assert "OVERSEAS_PROXY" in result.tags_warning
+        assert "DXRATING_DATA_URL" in result.tags_warning
+        assert store.get_chart("10030:dx:3") is not None
+        assert store.get_cache_meta(CACHE_KEY_DXRATING_TAGS) is None

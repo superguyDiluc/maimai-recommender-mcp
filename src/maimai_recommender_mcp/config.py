@@ -6,8 +6,12 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Literal
 
-from pydantic import Field, field_validator
+from pydantic import Field, ValidationInfo, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+DEFAULT_DIVING_FISH_BASE_URL = "https://www.diving-fish.com/api/maimaidxprober"
+DEFAULT_LXNS_BASE_URL = "https://maimai.lxns.net/api/v0/maimai"
+DEFAULT_DXRATING_DATA_URL = "https://miruku.dxrating.net/api/v1/dxdata"
 
 
 def _default_data_dir() -> Path:
@@ -32,6 +36,17 @@ class Settings(BaseSettings):
     lxns_friend_code: str | None = None
     lxns_api_token: str | None = None
 
+    network_mode: Literal["auto", "direct", "proxy_all"] = "auto"
+    overseas_proxy: str | None = None
+
+    diving_fish_base_url: str = DEFAULT_DIVING_FISH_BASE_URL
+    lxns_base_url: str = DEFAULT_LXNS_BASE_URL
+    dxrating_data_url: str = DEFAULT_DXRATING_DATA_URL
+
+    catalog_ttl_sec: int = Field(default=86400, ge=0)
+    stats_ttl_sec: int = Field(default=43200, ge=0)
+    tags_ttl_sec: int = Field(default=86400, ge=0)
+
     mcp_transport: Literal["stdio", "streamable-http"] = "stdio"
     mcp_host: str = "127.0.0.1"
     mcp_port: int = Field(default=8765, ge=1, le=65535)
@@ -44,6 +59,7 @@ class Settings(BaseSettings):
         "diving_fish_import_token",
         "lxns_friend_code",
         "lxns_api_token",
+        "overseas_proxy",
         "mcp_auth_token",
         mode="before",
     )
@@ -52,6 +68,42 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value.strip() if isinstance(value, str) else value
+
+    @field_validator("network_mode", mode="before")
+    @classmethod
+    def _normalize_network_mode(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return "auto"
+        return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator(
+        "diving_fish_base_url",
+        "lxns_base_url",
+        "dxrating_data_url",
+        mode="before",
+    )
+    @classmethod
+    def _normalize_url_or_default(cls, value: object, info: ValidationInfo) -> object:
+        field_name = info.field_name or ""
+        default = cls.model_fields[field_name].default
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return default
+        if isinstance(value, str):
+            cleaned = value.strip()
+            return cleaned.rstrip("/") if field_name != "dxrating_data_url" else cleaned
+        return value
+
+    @field_validator(
+        "catalog_ttl_sec",
+        "stats_ttl_sec",
+        "tags_ttl_sec",
+        mode="before",
+    )
+    @classmethod
+    def _empty_ttl_to_default(cls, value: object, info: ValidationInfo) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return cls.model_fields[info.field_name or ""].default
+        return value
 
     @field_validator("data_dir", mode="before")
     @classmethod

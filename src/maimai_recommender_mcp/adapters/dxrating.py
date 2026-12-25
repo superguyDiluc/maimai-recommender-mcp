@@ -15,12 +15,15 @@ from __future__ import annotations
 
 import re
 import unicodedata
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
 from maimai_recommender_mcp.adapters.base import ChartTagsPayload, TagAdapter
 from maimai_recommender_mcp.schema import ChartType
+
+if TYPE_CHECKING:
+    from maimai_recommender_mcp.net.router import SmartHttpRouter
 
 DEFAULT_DXDATA_URL = "https://miruku.dxrating.net/api/v1/dxdata"
 
@@ -75,13 +78,22 @@ class DXRatingAdapter(TagAdapter):
         timeout: float = 45.0,
         locale: str = "zh-Hans",
         client: httpx.AsyncClient | None = None,
+        router: SmartHttpRouter | None = None,
     ) -> None:
         self.url = url
         self.timeout = timeout
         self.locale = locale
         self._client = client
+        self._router = router
 
     async def _get(self, *, headers: dict[str, str] | None = None) -> httpx.Response:
+        if self._router is not None:
+            return await self._router.request(
+                "GET",
+                self.url,
+                route="overseas",
+                headers=headers,
+            )
         if self._client is not None:
             return await self._client.get(self.url, headers=headers)
         async with httpx.AsyncClient(timeout=self.timeout) as client:
