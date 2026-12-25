@@ -151,16 +151,17 @@ def _notes_from_ratios(
 
 
 def _build_realistic_catalog() -> list[CanonicalChart]:
-    """Generate a balanced 640-chart catalog covering Lv.10–14+, SD & DX, BPM 120–225.
+    """Generate a balanced catalog covering <=7.9 Basic/Adv filler plus Lv.8–14+, SD & DX, BPM 120–225.
 
     Mirroring real maimai DX catalog proportions (no player-skewing duplication):
-    160 charts per bracket × 4 brackets, balanced evenly across 5 styles, SD/DX, and BPMs.
+    160 charts per main bracket + 240 Basic/Adv `<=7.9` charts (880 total) so tests catch
+    any leakage of `<=7.9` low-note/high-tap charts into `8.0-10.9` novice calibration.
     """
     catalog: list[CanonicalChart] = []
 
     bracket_specs = [
         # (name, ds_values, base_total, step_total, avg_acc)
-        ("<=10.9", [10.1, 10.4, 10.7, 10.9], 360, 45, 98.8),
+        ("8.0-10.9", [10.1, 10.4, 10.7, 10.9], 360, 45, 98.8),
         ("11.0-12.9", [11.2, 11.7, 12.2, 12.7], 500, 60, 99.0),
         ("13.0-13.9", [13.1, 13.3, 13.5, 13.8], 670, 80, 99.3),
         (">=14.0", [14.0, 14.2, 14.4, 14.6], 890, 85, 99.1),
@@ -175,7 +176,7 @@ def _build_realistic_catalog() -> list[CanonicalChart]:
                 for ctype in ("sd", "dx"):
                     for ds_i, ds in enumerate(ds_vals):
                         total = base_total + style_i * step_total + rep * 5
-                        if brk_name == "<=10.9":
+                        if brk_name == "8.0-10.9":
                             slide_base, brk_base = 0.04, 0.025
                         elif brk_name == "11.0-12.9":
                             slide_base, brk_base = 0.06, 0.028
@@ -238,6 +239,46 @@ def _build_realistic_catalog() -> list[CanonicalChart]:
                             )
                         )
                         idx += 1
+
+    # Add 240 Basic/Advanced filler charts (<=7.9) mirroring real CN catalog skew:
+    # low total notes (~180–340), high tap ratio (~0.80–0.90), low slide ratio (~0.03–0.06).
+    for i in range(240):
+        ctype = "dx" if i % 2 == 0 else "sd"
+        ds = [3.5, 5.0, 6.2, 7.5][i % 4]
+        total = 180 + (i % 9) * 20
+        slide_r = 0.03 + (i % 4) * 0.01
+        hold_r = 0.05 + (i % 3) * 0.015
+        touch_r = 0.04
+        break_r = 0.025 + (i % 3) * 0.01
+        tap, hold, slide, touch, brk = _notes_from_ratios(
+            total,
+            chart_type=ctype,
+            slide_r=slide_r,
+            hold_r=hold_r,
+            touch_r=touch_r,
+            break_r=break_r,
+        )
+        catalog.append(
+            _mk_chart(
+                f"cat_bas_{i}:{ctype}:0",
+                title=f"Cat_BAS_{i}",
+                chart_type=ctype,
+                ds=ds,
+                fit_diff=ds,
+                is_new=(i % 4 == 0),
+                bpm=bpm_cycle[i % len(bpm_cycle)],
+                tap=tap,
+                hold=hold,
+                slide=slide,
+                touch=touch,
+                brk=brk,
+                global_avg=99.0,
+                std_dev=0.45,
+                cnt=600,
+                sss_rate=0.65,
+                sssp_rate=0.40,
+            )
+        )
     return catalog
 
 
@@ -998,3 +1039,38 @@ def test_t08_b50_only_vs_full_records_traction_and_patch_discovery() -> None:
     assert full_uids == ["t08_patch:dx:3"]
     assert patch_full.tiers[0].recommendations[0].is_patch is True
     assert b50_uids == []
+
+
+def test_balanced_lv10_novice_not_skewed_by_basic_adv_charts() -> None:
+    """Balanced Lv.10–10.9 novice stays neutral despite 240 low-note `<=7.9` filler charts."""
+    catalog = _build_realistic_catalog()
+    lv10_charts = [c for c in catalog if ds_bracket(c.ds) == "8.0-10.9"]
+    b35_pool = [c for c in lv10_charts if not c.is_new]
+    b15_pool = [c for c in lv10_charts if c.is_new]
+
+    def _pick_balanced(pool_charts: list[CanonicalChart], per_style: int) -> list[CanonicalChart]:
+        picked: list[CanonicalChart] = []
+        for s_i in range(5):
+            matching = [c for c in pool_charts if f"_{s_i}_" in c.chart_uid]
+            picked.extend(matching[:per_style])
+        return picked
+
+    chosen_b35 = _pick_balanced(b35_pool, 7)
+    chosen_b15 = _pick_balanced(b15_pool, 3)
+    assert len(chosen_b35) == 35 and len(chosen_b15) == 15
+
+    scores = [_mk_score(c, c.global_avg - 0.5, is_b15=False, in_b50=True) for c in chosen_b35]
+    scores += [_mk_score(c, c.global_avg - 0.5, is_b15=True, in_b50=True) for c in chosen_b15]
+    snapshot = _build_snapshot(
+        "diving_fish:lv10_balanced",
+        scores,
+        is_full_records=False,
+        b35_uids=[c.chart_uid for c in chosen_b35],
+        b15_uids=[c.chart_uid for c in chosen_b15],
+    )
+
+    profile = TalentTreeEngine().build_profile(snapshot, catalog)
+    for dim in profile.report.dimensions:
+        assert 45.0 <= dim.score <= 55.0, f"{dim.key} skewed by <=7.9 charts: {dim.score}"
+    assert profile.report.strengths == []
+    assert profile.report.weaknesses == []

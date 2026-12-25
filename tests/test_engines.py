@@ -310,6 +310,37 @@ def test_personal_diff_direction_clamping_and_tag_fusion() -> None:
     expected_l2 = (0.5 * 0.40 + 1.0 * 0.10) / 1.5
     assert r_mixed.layer2_bias == pytest.approx(expected_l2, abs=1e-3)
 
+    # R-04: solo overlapping L1 tag must NOT cancel out its 0.5x downweight (share = 0.225, NOT 0.45).
+    neutral_chart = easy_for_me.model_copy(update={"chart_uid": "solo_overlap:dx:3", "tags": ["星星谱"]})
+    profile_saved_dims = dict(profile.dimension_biases)
+    profile_saved_bpm = (profile.bpm_high_bias, profile.bpm_mid_bias, profile.bpm_low_bias)
+    profile.dimension_biases = {k: 0.05 for k in profile.dimension_biases}
+    profile.bpm_high_bias = profile.bpm_mid_bias = profile.bpm_low_bias = 0.05
+    r_solo_overlap = engine.personal_diff(neutral_chart, profile)
+    expected_solo_fused = 0.775 * r_solo_overlap.layer1_bias + 0.225 * 0.40
+    assert r_solo_overlap.layer1_bias != pytest.approx(0.40, abs=1e-2)
+    assert r_solo_overlap.layer2_bias == pytest.approx(0.40, abs=1e-3)
+    assert r_solo_overlap.bias_user == pytest.approx(expected_solo_fused, abs=2e-3)
+    profile.tag_biases["交互"] = 0.40
+    r_solo_non_overlap = engine.personal_diff(
+        neutral_chart.model_copy(update={"tags": ["交互"]}),
+        profile,
+    )
+    expected_non_overlap_fused = 0.55 * r_solo_non_overlap.layer1_bias + 0.45 * 0.40
+    assert r_solo_non_overlap.bias_user == pytest.approx(expected_non_overlap_fused, abs=2e-3)
+    assert r_solo_overlap.bias_user < r_solo_non_overlap.bias_user - 0.05
+    profile.dimension_biases = profile_saved_dims
+    profile.bpm_high_bias, profile.bpm_mid_bias, profile.bpm_low_bias = profile_saved_bpm
+    profile.tag_biases["交互"] = 0.10
+
+    # ds_bracket separates Basic/Adv (<=7.9) from Lv.8-10 (8.0-10.9).
+    from maimai_recommender_mcp.engine.talent_tree import ds_bracket
+
+    assert ds_bracket(7.9) == "<=7.9"
+    assert ds_bracket(8.0) == "8.0-10.9"
+    assert ds_bracket(10.9) == "8.0-10.9"
+    assert ds_bracket(11.0) == "11.0-12.9"
+
     # Extreme biases must clamp strictly inside [-0.8, +0.8].
     profile.dimension_biases = {k: 5.0 for k in profile.dimension_biases}
     profile.bpm_high_bias = 5.0

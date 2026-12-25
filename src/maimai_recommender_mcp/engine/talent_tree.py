@@ -119,9 +119,15 @@ def _percentile(sorted_vals: Sequence[float], q: float) -> float:
 
 
 def ds_bracket(ds: float) -> str:
-    """Map official chart constant `ds` into one of the four calibration brackets."""
+    """Map official chart constant `ds` into one of the five calibration brackets.
+
+    Separates Basic/Advanced charts (`<=7.9`) from Lv.8–10 (`8.0-10.9`) so low-difficulty
+    filler charts never compress `notes`/`tap`/`slide` quantiles for Lv.8–10 novices.
+    """
+    if ds < 7.95:
+        return "<=7.9"
     if ds < 10.95:
-        return "<=10.9"
+        return "8.0-10.9"
     if ds < 12.95:
         return "11.0-12.9"
     if ds < 13.95:
@@ -1111,8 +1117,14 @@ class TalentTreeEngine:
         has_matched_tags = tag_weight_sum > 0.0
         layer2_bias = (tag_weighted_sum / tag_weight_sum) if has_matched_tags else 0.0
 
-        # Confidence-weighted fusion eliminates Layer 1 + Layer 2 double counting.
-        fused_bias = (0.55 * layer1_bias + 0.45 * layer2_bias) if has_matched_tags else layer1_bias
+        # Confidence-weighted fusion eliminates Layer 1 + Layer 2 double counting;
+        # scaling L2 share by min(1.0, tag_weight_sum) ensures a solo overlapping tag
+        # (weight 0.5) genuinely receives half share (0.225) instead of canceling out.
+        if has_matched_tags:
+            l2_share = 0.45 * min(1.0, tag_weight_sum)
+            fused_bias = (1.0 - l2_share) * layer1_bias + l2_share * layer2_bias
+        else:
+            fused_bias = layer1_bias
         bias_user = round(
             _clamp(fused_bias, MIN_PERSONAL_BIAS, MAX_PERSONAL_BIAS),
             3,
