@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import uuid
 from collections.abc import Sequence
 from datetime import datetime, timezone
@@ -278,6 +279,7 @@ class RecommenderService:
         self.lxns = lxns or LxnsAdapter(
             friend_code=self.settings.lxns_friend_code,
             api_token=self.settings.lxns_api_token,
+            token_type=self.settings.lxns_token_type,
             base_url=self.settings.lxns_base_url,
             router=self.router,
         )
@@ -299,9 +301,12 @@ class RecommenderService:
             self.store,
             self.diving_fish,
             self.dxrating,
+            lxns=self.lxns,
+            enable_lxns_aliases=self.settings.enable_lxns_aliases,
             catalog_ttl_sec=self.settings.catalog_ttl_sec,
             stats_ttl_sec=self.settings.stats_ttl_sec,
             tags_ttl_sec=self.settings.tags_ttl_sec,
+            aliases_ttl_sec=self.settings.aliases_ttl_sec,
         )
         self.talent_engine = TalentTreeEngine()
         self.peer_engine = PeerB50Engine(
@@ -329,26 +334,28 @@ class RecommenderService:
         *,
         provider: str | None = None,
     ) -> str:
+        stored_list = self.store.list_accounts()
+        stored_by_lower = {acct.casefold(): acct for acct in stored_list}
+
         if account and account.strip():
             raw = account.strip()
             if ":" in raw:
-                return raw
+                return stored_by_lower.get(raw.casefold(), raw)
             if provider:
-                return f"{provider}:{raw}"
-            stored = set(self.store.list_accounts())
+                candidate = f"{provider}:{raw}"
+                return stored_by_lower.get(candidate.casefold(), candidate)
             preferred = f"{self.settings.default_provider}:{raw}"
-            if preferred in stored:
-                return preferred
-            for prov in ("diving_fish", "lxns", "arcade_qr"):
+            if preferred.casefold() in stored_by_lower:
+                return stored_by_lower[preferred.casefold()]
+            for prov in self.registry.list_scores():
                 candidate = f"{prov}:{raw}"
-                if candidate in stored:
-                    return candidate
+                if candidate.casefold() in stored_by_lower:
+                    return stored_by_lower[candidate.casefold()]
             return preferred
 
-        stored_list = self.store.list_accounts()
         default_key = self.settings.default_account_key
-        if default_key in stored_list:
-            return default_key
+        if default_key.casefold() in stored_by_lower:
+            return stored_by_lower[default_key.casefold()]
         if default_key == "default" and stored_list:
             return stored_list[0]
         return default_key
@@ -530,18 +537,10 @@ class RecommenderService:
             resolved_provider = self.settings.default_provider
 
         adapter = self.registry.get_score(resolved_provider)
-        fetch_kwargs: dict[str, Any] = {"charts_by_source_id": source_index}
-
-        if resolved_provider == "diving_fish":
-            default_df_user = (self.settings.diving_fish_username or "").strip()
-            req_user = (account or "").strip()
-            if req_user and default_df_user and req_user != default_df_user:
-                # Never send the default owner's private Import-Token when querying another user.
-                fetch_kwargs["use_full_records"] = False
-            elif req_user and not default_df_user:
-                fetch_kwargs["use_full_records"] = False
-        elif resolved_provider == "arcade_qr":
-            fetch_kwargs["qr_payload"] = qr_payload
+        fetch_kwargs: dict[str, Any] = {
+            "charts_by_source_id": source_index,
+            "qr_payload": qr_payload,
+        }
 
         snapshot = await adapter.fetch_player_snapshot(account, **fetch_kwargs)
         saved_count = self.store.save_player_snapshot(snapshot, replace=True)
@@ -561,6 +560,18 @@ class RecommenderService:
             "catalog": catalog_result.model_dump(mode="json"),
         }
 
+        catalog_parts = [
+            f"曲库 `{catalog_result.catalog_status}`",
+            f"统计 `{catalog_result.stats_status}`",
+            f"Tag `{catalog_result.tags_status}`",
+        ]
+        if catalog_result.aliases_status != "skipped":
+            catalog_parts.append(f"别名 `{catalog_result.aliases_status}`")
+        removed_note = (
+            f" ｜ 下架清理 `{catalog_result.removed_charts_count}` 张"
+            if catalog_result.removed_charts_count > 0
+            else ""
+        )
         lines = [
             f"### 同步完成 · `{snapshot.account_key}`",
             (
@@ -575,12 +586,16 @@ class RecommenderService:
             ),
             (
                 f"- **曲库底座**：共 `{catalog_result.total_charts}` 张谱面"
-                f"（曲库 `{catalog_result.catalog_status}` / 统计 `{catalog_result.stats_status}`"
-                f" / Tag `{catalog_result.tags_status}`，Tag 覆盖率 `{catalog_result.tag_match_rate:.1%}`）"
+                f"（{' / '.join(catalog_parts)}，Tag 覆盖率 `{catalog_result.tag_match_rate:.1%}`）{removed_note}"
             ),
         ]
-        if catalog_result.tags_warning:
-            lines.append(f"> ⚠️ {catalog_result.tags_warning}")
+        for warning in (
+            catalog_result.stats_warning,
+            catalog_result.tags_warning,
+            catalog_result.aliases_warning,
+        ):
+            if warning:
+                lines.append(f"> ⚠️ {warning}")
         return "\n".join(lines), result_payload
 
     # ------------------------------------------------------------------
@@ -682,22 +697,25 @@ class RecommenderService:
         prefs = self.store.get_user_prefs(account_key)
 
         if act == "list":
+            available_tags = self.store.list_available_tags()
             res: dict[str, Any] = {
                 "action": act,
                 "account_key": account_key,
                 "blocked_charts": list(prefs.blocked_charts),
                 "blocked_tags": list(prefs.blocked_tags),
+                "available_tags": available_tags,
             }
             charts_text = "、".join(f"`{uid}`" for uid in prefs.blocked_charts) if prefs.blocked_charts else "无"
             tags_text = "、".join(f"`{tag}`" for tag in prefs.blocked_tags) if prefs.blocked_tags else "无"
-            md = "\n".join(
-                [
-                    f"### 黑名单概览 · `{account_key}`",
-                    f"- **拉黑谱面（`{len(prefs.blocked_charts)}`）**：{charts_text}",
-                    f"- **拉黑标签（`{len(prefs.blocked_tags)}`）**：{tags_text}",
-                ]
-            )
-            return md, res
+            lines = [
+                f"### 黑名单概览 · `{account_key}`",
+                f"- **拉黑谱面（`{len(prefs.blocked_charts)}`）**：{charts_text}",
+                f"- **拉黑标签（`{len(prefs.blocked_tags)}`）**：{tags_text}",
+            ]
+            if available_tags:
+                avail_text = "、".join(f"`{tag}`" for tag in available_tags)
+                lines.append(f"- **当前曲库可用标签（`{len(available_tags)}`）**：{avail_text}")
+            return "\n".join(lines), res
 
         if act in ("block_chart", "unblock_chart"):
             targets = _normalize_str_list(chart_uids)
@@ -876,29 +894,38 @@ class RecommenderService:
         refreshed: list[dict[str, Any]] = []
         errors: list[dict[str, str]] = []
 
-        for peer in peers:
-            try:
-                adapter = self.registry.get_score(peer.provider)
-                snap = await adapter.fetch_peer_bests(
-                    peer.account,
-                    charts_by_source_id=source_index,
-                )
-                b50_scores = [s for s in snap.scores if s.in_b50] or snap.scores
-                count = self.store.save_peer_bests(
-                    peer.peer_id,
-                    b50_scores,
-                    last_rating=snap.total_rating,
-                )
-                refreshed.append(
-                    {
+        semaphore = asyncio.Semaphore(4)
+
+        async def _refresh_one(peer: PeerGroupMember) -> tuple[bool, dict[str, Any]]:
+            async with semaphore:
+                try:
+                    adapter = self.registry.get_score(peer.provider)
+                    snap = await adapter.fetch_peer_bests(
+                        peer.account,
+                        charts_by_source_id=source_index,
+                    )
+                    b50_scores = [s for s in snap.scores if s.in_b50] or snap.scores
+                    count = self.store.save_peer_bests(
+                        peer.peer_id,
+                        b50_scores,
+                        last_rating=snap.total_rating,
+                    )
+                    return True, {
                         "peer_id": peer.peer_id,
                         "provider": peer.provider,
                         "last_rating": snap.total_rating,
                         "scores_saved": count,
                     }
-                )
-            except Exception as exc:  # noqa: BLE001 - continue refreshing remaining peers
-                errors.append({"peer_id": peer.peer_id, "error": str(exc)})
+                except Exception as exc:  # noqa: BLE001 - continue refreshing remaining peers
+                    return False, {"peer_id": peer.peer_id, "error": str(exc)}
+
+        if peers:
+            outcomes = await asyncio.gather(*(_refresh_one(peer) for peer in peers))
+            for ok, payload in outcomes:
+                if ok:
+                    refreshed.append(payload)
+                else:
+                    errors.append(payload)
 
         lines = [
             f"已刷新 L2 标杆玩家：成功 **`{len(refreshed)}`** / 共 `{len(peers)}` 人"

@@ -322,9 +322,9 @@ async def test_server_registers_eight_tools_with_schemas_and_annotations() -> No
     assert _find_numeric_bounds(rec_props["per_tier_limit"]) == (1, 20)
     assert _find_numeric_bounds(rec_props["recall_size"]) == (1, 50)
     assert _find_numeric_bounds(rec_props["min_gain"]) == (0, 100)
-    assert _find_numeric_bounds(rec_props["target_rating"]) == (1000, 17000)
-    assert _find_numeric_bounds(rec_props["ds_min"]) == (1.0, 15.0)
-    assert _find_numeric_bounds(rec_props["ds_max"]) == (1.0, 15.0)
+    assert _find_numeric_bounds(rec_props["target_rating"]) == (1000, 20000)
+    assert _find_numeric_bounds(rec_props["ds_min"]) == (1.0, 16.0)
+    assert _find_numeric_bounds(rec_props["ds_max"]) == (1.0, 16.0)
 
     # Verify canonical 21 DXRating tags appear in all tag-filtering parameter descriptions.
     for tool_name, param_name in (
@@ -416,6 +416,9 @@ async def test_end_to_end_all_eight_tools(tmp_path: Path) -> None:
         )
         mock.get("https://miruku.dxrating.net/api/v1/dxdata").mock(
             return_value=httpx.Response(200, json=_build_fixture_dxdata(), headers={"ETag": '"d1"'})
+        )
+        mock.get("https://maimai.lxns.net/api/v0/maimai/alias/list").mock(
+            return_value=httpx.Response(200, json={"aliases": [{"song_id": 100, "aliases": ["星光"]}]})
         )
         records_route = mock.get("https://www.diving-fish.com/api/maimaidxprober/player/records").mock(
             return_value=httpx.Response(200, json=alice_records)
@@ -832,6 +835,9 @@ async def test_sync_player_data_dxrating_timeout_surfaces_warning(tmp_path: Path
         mock.get("https://miruku.dxrating.net/api/v1/dxdata").mock(
             side_effect=httpx.ReadTimeout("dxrating timed out")
         )
+        mock.get("https://maimai.lxns.net/api/v0/maimai/alias/list").mock(
+            return_value=httpx.Response(200, json={"aliases": []})
+        )
         mock.get("https://www.diving-fish.com/api/maimaidxprober/player/records").mock(
             return_value=httpx.Response(200, json=alice_records)
         )
@@ -882,6 +888,9 @@ async def test_talent_tree_7d_radar_and_empty_slot_notice(tmp_path: Path) -> Non
         mock.get("https://miruku.dxrating.net/api/v1/dxdata").mock(
             return_value=httpx.Response(200, json=_build_fixture_dxdata(), headers={"ETag": '"d1"'})
         )
+        mock.get("https://maimai.lxns.net/api/v0/maimai/alias/list").mock(
+            return_value=httpx.Response(200, json={"aliases": []})
+        )
         mock.get("https://www.diving-fish.com/api/maimaidxprober/player/records").mock(
             return_value=httpx.Response(200, json=alice_records)
         )
@@ -902,3 +911,195 @@ async def test_talent_tree_7d_radar_and_empty_slot_notice(tmp_path: Path) -> Non
             assert isinstance(talent_res.content[1], mt.ImageContent)
             assert talent_res.content[1].mime_type == "image/png"
             assert base64.b64decode(talent_res.content[1].data).startswith(b"\x89PNG\r\n\x1a\n")
+
+
+@pytest.mark.asyncio
+async def test_refresh_peers_runs_concurrently_with_semaphore_4(tmp_path: Path) -> None:
+    import asyncio
+    from datetime import datetime, timezone
+
+    from maimai_recommender_mcp.adapters.base import ScoreAdapter
+    from maimai_recommender_mcp.schema import PeerGroupMember, PlayerSnapshot
+
+    in_flight = 0
+    max_in_flight = 0
+
+    class SlowPeerAdapter(ScoreAdapter):
+        name = "diving_fish"
+
+        async def fetch_player_snapshot(self, account: str | None = None, **kwargs: Any) -> PlayerSnapshot:
+            return await self.fetch_peer_bests(account or "x")
+
+        async def fetch_peer_bests(self, account: str, **kwargs: Any) -> PlayerSnapshot:
+            nonlocal in_flight, max_in_flight
+            in_flight += 1
+            max_in_flight = max(max_in_flight, in_flight)
+            await asyncio.sleep(0.04)
+            in_flight -= 1
+            return PlayerSnapshot(
+                account_key=f"diving_fish:{account}",
+                source="diving_fish",
+                display_name=account,
+                total_rating=14000,
+                scores=[],
+                synced_at=datetime.now(timezone.utc),
+            )
+
+    settings = Settings(data_dir=tmp_path / "peer_conc")
+    service = RecommenderService(settings=settings, diving_fish=SlowPeerAdapter())  # type: ignore[arg-type]
+    try:
+        for i in range(6):
+            service.store.add_peer(
+                PeerGroupMember(peer_id=f"diving_fish:p{i}", provider="diving_fish", account=f"p{i}")
+            )
+        md, res = await service.manage_peer_group(action="refresh")
+        assert len(res["refreshed"]) == 6
+        assert not res["errors"]
+        assert 2 <= max_in_flight <= 4
+        assert "成功 **`6`** / 共 `6` 人" in md
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_case_insensitive_account_and_import_token_only_sync(tmp_path: Path) -> None:
+    alice_records = {
+        "username": "alice",
+        "nickname": "Alice",
+        "records": [
+            {"song_id": 100, "title": "Starlight Slide", "type": "SD", "level_index": 3, "achievements": 100.55, "dxScore": 1700},
+        ],
+    }
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as mock:
+        mock.get("https://www.diving-fish.com/api/maimaidxprober/music_data").mock(
+            return_value=httpx.Response(200, json=_build_fixture_songs(), headers={"ETag": '"v1"'})
+        )
+        mock.get("https://www.diving-fish.com/api/maimaidxprober/chart_stats").mock(
+            return_value=httpx.Response(200, json=_build_fixture_stats(), headers={"ETag": '"s1"'})
+        )
+        mock.get("https://miruku.dxrating.net/api/v1/dxdata").mock(
+            return_value=httpx.Response(200, json=_build_fixture_dxdata(), headers={"ETag": '"d1"'})
+        )
+        mock.get("https://maimai.lxns.net/api/v0/maimai/alias/list").mock(
+            return_value=httpx.Response(200, json={"aliases": []})
+        )
+        rec_route = mock.get("https://www.diving-fish.com/api/maimaidxprober/player/records").mock(
+            return_value=httpx.Response(200, json=alice_records)
+        )
+
+        # Case 1: Username case mismatch ("Alice" in settings vs "alice" returned by API)
+        s1 = Settings(
+            data_dir=tmp_path / "case_user",
+            diving_fish_username="Alice",
+            diving_fish_import_token="tok-alice",
+            network_mode="direct",
+        )
+        svc1 = RecommenderService(settings=s1)
+        try:
+            _md, payload = await svc1.sync_player_data(account="ALICE")
+            assert payload["is_full_records"] is True
+            assert payload["account_key"] == "diving_fish:alice"
+            assert rec_route.call_count == 1
+            assert svc1._resolve_account_key("Alice") == "diving_fish:alice"
+            assert svc1._resolve_account_key(None) == "diving_fish:alice"
+            _md_bl, bl = svc1.manage_blacklist(action="list", account="Alice")
+            assert bl["account_key"] == "diving_fish:alice"
+            assert "星星" in bl["available_tags"]
+            assert "当前曲库可用标签" in _md_bl
+        finally:
+            await svc1.aclose()
+
+        # Case 2: Import-Token only (username unset) still uses full records
+        s2 = Settings(
+            data_dir=tmp_path / "token_only",
+            diving_fish_username=None,
+            diving_fish_import_token="tok-only",
+            network_mode="direct",
+        )
+        svc2 = RecommenderService(settings=s2)
+        try:
+            _md2, payload2 = await svc2.sync_player_data()
+            assert payload2["is_full_records"] is True
+            assert rec_route.call_count == 2
+        finally:
+            await svc2.aclose()
+
+
+@pytest.mark.asyncio
+async def test_pluggable_score_adapter_and_future_version_bounds(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    from maimai_recommender_mcp.adapters.base import ScoreAdapter
+    from maimai_recommender_mcp.schema import CanonicalScore, PlayerSnapshot
+
+    class CustomMockAdapter(ScoreAdapter):
+        name = "mock_v2"
+
+        async def fetch_player_snapshot(self, account: str | None = None, **kwargs: Any) -> PlayerSnapshot:
+            acct = account or "default"
+            return PlayerSnapshot(
+                account_key=f"mock_v2:{acct}",
+                source="mock_v2",
+                display_name=acct,
+                total_rating=308,
+                b35_rating=308,
+                b35_floor=308,
+                scores=[
+                    CanonicalScore(
+                        chart_uid="100:sd:3",
+                        achievement=100.5,
+                        dx_score=1700,
+                        official_rating=308,
+                        source="mock_v2",
+                        synced_at=datetime.now(timezone.utc),
+                        is_b15=False,
+                        in_b50=True,
+                    )
+                ],
+                b35_uids=["100:sd:3"],
+                is_full_records=True,
+                synced_at=datetime.now(timezone.utc),
+            )
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as mock:
+        mock.get("https://www.diving-fish.com/api/maimaidxprober/music_data").mock(
+            return_value=httpx.Response(200, json=_build_fixture_songs(), headers={"ETag": '"v1"'})
+        )
+        mock.get("https://www.diving-fish.com/api/maimaidxprober/chart_stats").mock(
+            return_value=httpx.Response(200, json=_build_fixture_stats(), headers={"ETag": '"s1"'})
+        )
+        mock.get("https://miruku.dxrating.net/api/v1/dxdata").mock(
+            return_value=httpx.Response(200, json=_build_fixture_dxdata(), headers={"ETag": '"d1"'})
+        )
+        mock.get("https://maimai.lxns.net/api/v0/maimai/alias/list").mock(
+            return_value=httpx.Response(200, json={"aliases": []})
+        )
+
+        settings = Settings(data_dir=tmp_path / "pluggable", network_mode="direct")
+        service = RecommenderService(settings=settings)
+        service.registry.register_score(CustomMockAdapter())
+        try:
+            _md, payload = await service.sync_player_data(provider="mock_v2", account="hero")  # type: ignore[arg-type]
+            assert payload["account_key"] == "mock_v2:hero"
+            # Dynamic lookup traverses registry.list_scores() with no hardcoded provider list
+            assert service._resolve_account_key("hero") == "mock_v2:hero"
+
+            # Verify server accepts version-safe bounds (ds_max=15.5, target_rating=18000)
+            server = create_server(service=service)
+            md_custom = _assert_markdown_only(
+                await server.call_tool(
+                    "recommend_by_ds_tiers",
+                    {"strategy": "custom", "ds_min": 14.0, "ds_max": 15.5, "account": "hero"},
+                )
+            )
+            assert "14.0" in md_custom or "当前 Rating" in md_custom
+            md_auto = _assert_markdown_only(
+                await server.call_tool(
+                    "recommend_by_ds_tiers",
+                    {"strategy": "auto", "target_rating": 18000, "account": "hero"},
+                )
+            )
+            assert "当前 Rating" in md_auto
+        finally:
+            await service.aclose()

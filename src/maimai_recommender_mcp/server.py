@@ -29,6 +29,7 @@ from maimai_recommender_mcp.adapters.diving_fish import DivingFishError
 from maimai_recommender_mcp.adapters.dxrating import DXRatingError
 from maimai_recommender_mcp.adapters.lxns import LxnsError
 from maimai_recommender_mcp.config import Settings, get_settings
+from maimai_recommender_mcp.data.rating import MAX_DS, MAX_TARGET_RATING
 from maimai_recommender_mcp.net.router import SmartHttpRouter
 from maimai_recommender_mcp.service import RecommenderService
 
@@ -396,7 +397,7 @@ def create_server(
             Field(
                 description="Target Rating for 'auto' step-ladder planning (e.g. 15000). Omit for next 500-rating milestone.",
                 ge=1000,
-                le=17000,
+                le=MAX_TARGET_RATING,
             ),
         ] = None,
         aggression: Annotated[
@@ -405,11 +406,11 @@ def create_server(
         ] = "balanced",
         ds_min: Annotated[
             float | None,
-            Field(description="Lower official chart constant (`ds`) bound for 'custom' strategy.", ge=1.0, le=15.0),
+            Field(description="Lower official chart constant (`ds`) bound for 'custom' strategy.", ge=1.0, le=MAX_DS),
         ] = None,
         ds_max: Annotated[
             float | None,
-            Field(description="Upper official chart constant (`ds`) bound for 'custom' strategy.", ge=1.0, le=15.0),
+            Field(description="Upper official chart constant (`ds`) bound for 'custom' strategy.", ge=1.0, le=MAX_DS),
         ] = None,
         pool: Annotated[
             Literal["auto", "b15", "b35", "all"],
@@ -441,7 +442,7 @@ def create_server(
             Field(
                 description=(
                     "Only include charts having at least one of these DXRating zh-Hans tags. "
-                    f"Canonical 21 tags: {CANONICAL_DXRATING_TAGS}."
+                    f"Call `manage_blacklist(action='list')` for live local DB tags (fallback hint: {CANONICAL_DXRATING_TAGS})."
                 )
             ),
         ] = None,
@@ -450,7 +451,7 @@ def create_server(
             Field(
                 description=(
                     "Exclude charts having any of these DXRating zh-Hans tags. "
-                    f"Canonical 21 tags: {CANONICAL_DXRATING_TAGS}."
+                    f"Call `manage_blacklist(action='list')` for live local DB tags (fallback hint: {CANONICAL_DXRATING_TAGS})."
                 )
             ),
         ] = None,
@@ -634,7 +635,8 @@ def create_server(
         name="manage_blacklist",
         description=(
             "Manage per-account blocked charts and DXRating tags excluded from recommendations. "
-            "Supports `list`, `block_chart`, `unblock_chart`, `block_tag`, and `unblock_tag`."
+            "Supports `list` (also returns live synced available tags from the local DB), "
+            "`block_chart`, `unblock_chart`, `block_tag`, and `unblock_tag`."
         ),
         annotations=_MUTATE_LOCAL,
         structured_output=False,
@@ -666,7 +668,7 @@ def create_server(
             Field(
                 description=(
                     "DXRating zh-Hans tags for 'block_tag'/'unblock_tag'. "
-                    f"Canonical 21 tags: {CANONICAL_DXRATING_TAGS}."
+                    f"Call `manage_blacklist(action='list')` for live local DB tags (fallback hint: {CANONICAL_DXRATING_TAGS})."
                 )
             ),
         ] = None,
