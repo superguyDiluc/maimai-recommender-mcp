@@ -329,8 +329,46 @@ def test_render_talent_radar_prefers_png_when_available(monkeypatch: pytest.Monk
     fake_png = b"\x89PNG\r\n\x1a\nFAKE"
     monkeypatch.setattr(
         "maimai_recommender_mcp.viz.radar.render_talent_radar_png",
-        lambda _report: fake_png,
+        lambda _report, font_path=None: fake_png,
     )
     data, mime = render_talent_radar(_sample_6d_report())
     assert data == fake_png
     assert mime == "image/png"
+
+
+def test_font_cache_no_tofu_fallback_and_custom_font_path(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path,
+) -> None:
+    import subprocess
+    from types import SimpleNamespace
+
+    from maimai_recommender_mcp.viz import radar as radar_mod
+
+    radar_mod.clear_font_cache()
+    monkeypatch.setattr(radar_mod, "_LINUX_CJK_FONT_CANDIDATES", ())
+    calls: list[list[str]] = []
+
+    def fake_run_latin(cmd: list[str], **kwargs: object) -> SimpleNamespace:
+        calls.append(cmd)
+        # Simulate Linux returning Latin-only DejaVuSans when no CJK font is installed.
+        latin = tmp_path / "DejaVuSans.ttf"
+        latin.write_bytes(b"fake")
+        return SimpleNamespace(stdout=str(latin))
+
+    monkeypatch.setattr(subprocess, "run", fake_run_latin)
+    report = _sample_6d_report()
+
+    # First & second call share @lru_cache (fc-match invoked at most once),
+    # and DejaVuSans is rejected so PNG returns None and radar falls back cleanly to SVG.
+    assert radar_mod.render_talent_radar_png(report) is None
+    data, mime = render_talent_radar(report)
+    assert len(calls) == 1
+    assert mime == "image/svg+xml"
+    _parse_svg(data.decode("utf-8"))
+
+    # Custom font_path overrides missing system CJK font cleanly.
+    custom_font = tmp_path / "custom_cjk.ttf"
+    custom_font.write_bytes(b"fake-font-bytes")
+    assert radar_mod._discover_cjk_font_path(str(custom_font)) == str(custom_font)
+    radar_mod.clear_font_cache()

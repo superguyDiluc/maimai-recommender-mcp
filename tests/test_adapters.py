@@ -1235,3 +1235,109 @@ def test_build_source_id_index_all_keys_and_utage_flag() -> None:
     assert by_uid["100001:dx:0"].is_utage is True
     assert by_uid["99999:dx:0"].is_utage is True
     assert by_uid["8:sd:3"].is_utage is False
+
+
+# ---------------------------------------------------------------------------
+# R-14 / R-16 Arcade QR safety & Settings tests
+# ---------------------------------------------------------------------------
+
+
+def test_arcade_qr_blocks_local_paths_and_enforces_size_limits(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from maimai_recommender_mcp.config import Settings
+
+    # 1. Settings defaults for local file access
+    s_stdio = Settings(_env_file=None, mcp_transport="stdio", qr_allow_local_file=None)
+    assert s_stdio.effective_qr_allow_local_file is True
+    s_http = Settings(_env_file=None, mcp_transport="streamable-http", qr_allow_local_file=None)
+    assert s_http.effective_qr_allow_local_file is False
+    s_override = Settings(_env_file=None, mcp_transport="streamable-http", qr_allow_local_file=True)
+    assert s_override.effective_qr_allow_local_file is True
+    s_font = Settings(_env_file=None, radar_font_path="  ", qr_max_image_bytes="")  # type: ignore[arg-type]
+    assert s_font.radar_font_path is None
+    assert s_font.qr_max_image_bytes == 5 * 1024 * 1024
+
+    # 2. allow_local_file=False must reject local paths WITHOUT probing Path.is_file()
+    def fail_is_file(self: Path) -> bool:
+        raise AssertionError(f"Path.is_file() must not be called when allow_local_file=False: {self}")
+
+    monkeypatch.setattr(Path, "is_file", fail_is_file)
+    for bad_path in ("/etc/passwd", "~/secret.png", "./qr.png", "../qr.png", "C:\\temp\\qr.png"):
+        with pytest.raises(ArcadeQrError, match="disabled"):
+            extract_sgwcmaid_code(bad_path, allow_local_file=False)
+
+    # Raw SGWCMAID code still works with allow_local_file=False
+    assert extract_sgwcmaid_code("SGWCMAIDSAFE1234", allow_local_file=False) == "SGWCMAIDSAFE1234"
+
+    # 3. Oversized base64 rejected BEFORE b64decode
+    oversized_b64 = base64.b64encode(b"x" * 2048).decode("ascii")
+    with pytest.raises(ArcadeQrError, match="maximum allowed size"):
+        extract_sgwcmaid_code(f"data:image/png;base64,{oversized_b64}", max_image_bytes=1024)
+
+    # 4. Oversized local file rejected when allow_local_file=True
+    monkeypatch.undo()
+    big_file = tmp_path / "big.png"
+    big_file.write_bytes(b"y" * 2048)
+    with pytest.raises(ArcadeQrError, match="maximum allowed size"):
+        extract_sgwcmaid_code(str(big_file), allow_local_file=True, max_image_bytes=1024)
+
+
+async def test_arcade_qr_closes_client_and_clears_expired_credentials(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    events: list[str] = []
+
+    class InvalidCredentialError(RuntimeError):
+        pass
+
+    class FakeIdentifier:
+        def __init__(self, credentials: bytes) -> None:
+            self.credentials = credentials
+
+    class FailingClient:
+        def __init__(self, exc: Exception) -> None:
+            self._exc = exc
+
+        async def __aenter__(self) -> FailingClient:
+            events.append("enter")
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            events.append("exit")
+
+        async def scores(self, identifier: FakeIdentifier, *, provider: Any) -> Any:
+            events.append("scores")
+            raise self._exc
+
+    current_exc: list[Exception] = [InvalidCredentialError("credentials expired")]
+
+    fake_maimai = types.ModuleType("maimai_py")
+    fake_maimai.MaimaiClient = lambda: FailingClient(current_exc[0])  # type: ignore[attr-defined]
+    fake_maimai.PlayerIdentifier = FakeIdentifier  # type: ignore[attr-defined]
+    fake_providers = types.ModuleType("maimai_py.providers")
+    fake_providers.ArcadeProvider = type("FakeArcadeProvider", (), {})  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "maimai_py", fake_maimai)
+    monkeypatch.setitem(sys.modules, "maimai_py.providers", fake_providers)
+
+    with SQLiteStore(tmp_path / "creds.db") as store:
+        adapter = ArcadeQrAdapter(store=store)
+        adapter.save_credentials("me", b"old-cred")
+
+        # Network timeout must close client WITHOUT wiping saved credentials
+        current_exc[0] = httpx.ReadTimeout("temporary timeout")
+        with pytest.raises(httpx.ReadTimeout):
+            await adapter.fetch_player_snapshot(account="me")
+        assert events == ["enter", "scores", "exit"]
+        assert adapter.load_credentials("me") == b"old-cred"
+
+        # Expired/invalid credentials must close client, clear credentials, and advise rescan
+        events.clear()
+        current_exc[0] = InvalidCredentialError("credentials expired")
+        with pytest.raises(ArcadeQrError, match="rescan"):
+            await adapter.fetch_player_snapshot(account="me")
+        assert events == ["enter", "scores", "exit"]
+        assert adapter.load_credentials("me") is None

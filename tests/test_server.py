@@ -454,7 +454,7 @@ async def test_end_to_end_all_eight_tools(tmp_path: Path) -> None:
                 assert records_route.call_count == 1
                 assert query_route.call_count == 1
 
-                # 2. get_player_talent_tree WITH PNG radar ImageContent
+                # 2. get_player_talent_tree WITH radar ImageContent (PNG if CJK font present, else SVG fallback)
                 talent_res = await server.call_tool(
                     "get_player_talent_tree",
                     {"account": "alice", "render_chart": True},
@@ -463,8 +463,12 @@ async def test_end_to_end_all_eight_tools(tmp_path: Path) -> None:
                 assert "个人天赋树" in talent_md
                 assert len(talent_res.content) == 2
                 assert isinstance(talent_res.content[1], mt.ImageContent)
-                assert talent_res.content[1].mime_type == "image/png"
-                assert base64.b64decode(talent_res.content[1].data).startswith(b"\x89PNG\r\n\x1a\n")
+                assert talent_res.content[1].mime_type in ("image/png", "image/svg+xml")
+                raw_img = base64.b64decode(talent_res.content[1].data)
+                if talent_res.content[1].mime_type == "image/png":
+                    assert raw_img.startswith(b"\x89PNG\r\n\x1a\n")
+                else:
+                    assert b"<svg " in raw_img and "7 维能力画像".encode("utf-8") in raw_img
 
                 talent_no_img = await server.call_tool(
                     "get_player_talent_tree",
@@ -909,8 +913,12 @@ async def test_talent_tree_7d_radar_and_empty_slot_notice(tmp_path: Path) -> Non
             assert "绝赞密度" in talent_md
             assert len(talent_res.content) == 2
             assert isinstance(talent_res.content[1], mt.ImageContent)
-            assert talent_res.content[1].mime_type == "image/png"
-            assert base64.b64decode(talent_res.content[1].data).startswith(b"\x89PNG\r\n\x1a\n")
+            assert talent_res.content[1].mime_type in ("image/png", "image/svg+xml")
+            raw_img = base64.b64decode(talent_res.content[1].data)
+            if talent_res.content[1].mime_type == "image/png":
+                assert raw_img.startswith(b"\x89PNG\r\n\x1a\n")
+            else:
+                assert b"<svg " in raw_img and "7 维能力画像".encode("utf-8") in raw_img
 
 
 @pytest.mark.asyncio
@@ -1103,3 +1111,139 @@ async def test_pluggable_score_adapter_and_future_version_bounds(tmp_path: Path)
             assert "当前 Rating" in md_auto
         finally:
             await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_talent_tree_tool_offloads_radar_and_forwards_font_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import asyncio
+    from datetime import datetime, timezone
+
+    import maimai_recommender_mcp.service as service_mod
+    from maimai_recommender_mcp.schema import CanonicalChart, CanonicalScore, ChartNotes, PlayerSnapshot
+
+    calls: list[dict[str, Any]] = []
+    real_to_thread = asyncio.to_thread
+
+    async def spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
+        calls.append({"func": func, "kwargs": kwargs})
+        return await real_to_thread(func, *args, **kwargs)
+
+    def stub_render(report: Any, *, font_path: str | None = None) -> tuple[bytes, str]:
+        return b"<svg></svg>", "image/svg+xml"
+
+    monkeypatch.setattr(service_mod.asyncio, "to_thread", spy_to_thread)
+    monkeypatch.setattr(service_mod, "render_talent_radar", stub_render)
+
+    settings = Settings(
+        data_dir=tmp_path / "radar_offload",
+        diving_fish_username="alice",
+        radar_font_path="/tmp/custom-cjk.ttf",
+    )
+    service = RecommenderService(settings=settings)
+    try:
+        service.store.upsert_charts(
+            [
+                CanonicalChart(
+                    chart_uid="100:sd:3",
+                    title="Starlight Slide",
+                    chart_type="sd",
+                    level_index=3,
+                    ds=13.7,
+                    notes=ChartNotes(tap=360, hold=40, slide=190, break_=30),
+                    source_ids={"diving_fish": "100"},
+                    fit_diff=13.45,
+                    global_avg=99.6,
+                    std_dev=0.7,
+                    cnt=500,
+                )
+            ]
+        )
+        service.store.save_player_snapshot(
+            PlayerSnapshot(
+                account_key="diving_fish:alice",
+                source="diving_fish",
+                display_name="Alice",
+                total_rating=308,
+                b35_rating=308,
+                b35_floor=308,
+                scores=[
+                    CanonicalScore(
+                        chart_uid="100:sd:3",
+                        achievement=100.55,
+                        dx_score=1700,
+                        official_rating=308,
+                        source="diving_fish",
+                        synced_at=datetime.now(timezone.utc),
+                        is_b15=False,
+                        in_b50=True,
+                    )
+                ],
+                b35_uids=["100:sd:3"],
+                is_full_records=False,
+                synced_at=datetime.now(timezone.utc),
+            )
+        )
+
+        server = create_server(service=service)
+        res = await server.call_tool("get_player_talent_tree", {"account": "alice", "render_chart": True})
+        assert not res.is_error
+        assert len(calls) == 1
+        assert calls[0]["func"] is stub_render
+        assert calls[0]["kwargs"]["font_path"] == "/tmp/custom-cjk.ttf"
+        assert isinstance(res.content[1], mt.ImageContent)
+        assert res.content[1].mime_type == "image/svg+xml"
+    finally:
+        await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_service_http_mode_blocks_qr_local_file_path(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    import types
+
+    class FakeClient:
+        async def __aenter__(self) -> FakeClient:
+            return self
+
+        async def __aexit__(self, *args: Any) -> None:
+            return None
+
+    fake_maimai = types.ModuleType("maimai_py")
+    fake_maimai.MaimaiClient = FakeClient  # type: ignore[attr-defined]
+    fake_maimai.PlayerIdentifier = object  # type: ignore[attr-defined]
+    fake_providers = types.ModuleType("maimai_py.providers")
+    fake_providers.ArcadeProvider = type("FakeArcadeProvider", (), {})  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "maimai_py", fake_maimai)
+    monkeypatch.setitem(sys.modules, "maimai_py.providers", fake_providers)
+
+    settings = Settings(
+        data_dir=tmp_path / "http_qr_sec",
+        mcp_transport="streamable-http",
+        network_mode="direct",
+    )
+    service = RecommenderService(settings=settings)
+    try:
+        assert service.arcade_qr.allow_local_file is False
+        with respx.mock(assert_all_mocked=True, assert_all_called=False) as mock:
+            mock.get("https://www.diving-fish.com/api/maimaidxprober/music_data").mock(
+                return_value=httpx.Response(200, json=_build_fixture_songs())
+            )
+            mock.get("https://www.diving-fish.com/api/maimaidxprober/chart_stats").mock(
+                return_value=httpx.Response(200, json=_build_fixture_stats())
+            )
+            mock.get("https://miruku.dxrating.net/api/v1/dxdata").mock(
+                return_value=httpx.Response(200, json=_build_fixture_dxdata())
+            )
+            mock.get("https://maimai.lxns.net/api/v0/maimai/alias/list").mock(
+                return_value=httpx.Response(200, json={"aliases": []})
+            )
+            with pytest.raises(ArcadeQrError, match="disabled"):
+                await service.sync_player_data(provider="arcade_qr", qr_payload="/etc/passwd")
+    finally:
+        await service.aclose()

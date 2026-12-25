@@ -14,14 +14,18 @@ from __future__ import annotations
 
 import base64
 import importlib
+import inspect
 import json
 import os
 import re
 import sqlite3
 import time
+from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
+
+import httpx
 
 from maimai_recommender_mcp.adapters.base import ScoreAdapter
 from maimai_recommender_mcp.data.rating import B15_SIZE, B35_SIZE, calc_chart_rating
@@ -36,6 +40,8 @@ from maimai_recommender_mcp.schema import (
 
 SGWCMAID_RE = re.compile(r"SGWCMAID[A-Za-z0-9]+")
 _DATA_URI_RE = re.compile(r"^data:image/[a-zA-Z0-9.+-]+;base64,(.+)$", re.DOTALL)
+_WINDOWS_DRIVE_RE = re.compile(r"^[a-zA-Z]:[\\/]")
+DEFAULT_MAX_QR_IMAGE_BYTES = 5 * 1024 * 1024  # 5 MiB
 _CREDENTIALS_TABLE_SQL = """
 CREATE TABLE IF NOT EXISTS arcade_credentials (
     account_key TEXT PRIMARY KEY,
@@ -43,6 +49,37 @@ CREATE TABLE IF NOT EXISTS arcade_credentials (
     updated_at REAL NOT NULL
 );
 """
+_T = TypeVar("_T")
+
+_AUTH_CLASS_KEYWORDS = (
+    "auth",
+    "credential",
+    "unauthorized",
+    "forbidden",
+    "token",
+    "expired",
+    "login",
+    "invalidplayer",
+    "identifier",
+)
+_AUTH_MSG_KEYWORDS = (
+    "expired",
+    "invalid credential",
+    "invalid credentials",
+    "unauthorized",
+    "forbidden",
+    "relogin",
+    "re-login",
+    "not logged in",
+    "auth failed",
+    "authentication",
+    "invalid token",
+    "token expired",
+    "凭证",
+    "过期",
+    "登录失效",
+    "未登录",
+)
 
 
 class ArcadeQrError(RuntimeError):
@@ -103,7 +140,60 @@ def _decode_qr_image_bytes(image_bytes: bytes) -> str:
     raise ArcadeQrError("Could not detect a valid QR code in the provided image.")
 
 
-def extract_sgwcmaid_code(qr_payload: str) -> str:
+def _looks_like_local_path(payload: str) -> bool:
+    if len(payload) >= 512 or "\n" in payload:
+        return False
+    if payload.startswith(("/", "~/", "./", "../", "~\\", ".\\", "..\\")):
+        return True
+    return bool(_WINDOWS_DRIVE_RE.match(payload))
+
+
+def _is_auth_credential_error(exc: BaseException) -> bool:
+    if isinstance(exc, (TimeoutError, ConnectionError, OSError, httpx.TimeoutException, httpx.NetworkError)):
+        return False
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code in (401, 403)
+    cls_name = type(exc).__name__.lower()
+    if any(kw in cls_name for kw in _AUTH_CLASS_KEYWORDS):
+        return True
+    msg = str(exc).lower()
+    return any(kw in msg for kw in _AUTH_MSG_KEYWORDS)
+
+
+async def _close_client_fallback(client: Any) -> None:
+    candidates: list[Any] = [client]
+    inner = getattr(client, "_client", None)
+    if inner is not None and inner is not client:
+        candidates.append(inner)
+    for target in candidates:
+        for method_name in ("aclose", "close"):
+            closer = getattr(target, method_name, None)
+            if callable(closer):
+                try:
+                    result = closer()
+                    if inspect.isawaitable(result):
+                        await result
+                except Exception:  # noqa: BLE001 - never mask caller error
+                    pass
+                return
+
+
+async def _run_with_client_cleanup(client: Any, fn: Callable[[Any], Awaitable[_T]]) -> _T:
+    if hasattr(client, "__aenter__") and hasattr(client, "__aexit__"):
+        async with client as active_client:
+            return await fn(active_client)
+    try:
+        return await fn(client)
+    finally:
+        await _close_client_fallback(client)
+
+
+def extract_sgwcmaid_code(
+    qr_payload: str,
+    *,
+    allow_local_file: bool = True,
+    max_image_bytes: int = DEFAULT_MAX_QR_IMAGE_BYTES,
+) -> str:
     """Extract a `SGWCMAID...` login code from a raw string, image path, or base64 image."""
     payload = qr_payload.strip()
     if not payload:
@@ -114,28 +204,50 @@ def extract_sgwcmaid_code(qr_payload: str) -> str:
     if match:
         return match.group(0)
 
-    # 2. Local image file path.
-    candidate_path = Path(payload).expanduser()
-    if len(payload) < 512 and "\n" not in payload and candidate_path.is_file():
-        decoded = _decode_qr_image_bytes(candidate_path.read_bytes())
-        match = SGWCMAID_RE.search(decoded)
-        if not match:
-            raise ArcadeQrError(
-                f"Decoded QR content from {candidate_path} does not contain a SGWCMAID code."
-            )
-        return match.group(0)
+    # 2. Local image file path (blocked cleanly without filesystem probing when disallowed).
+    if not allow_local_file and _looks_like_local_path(payload):
+        raise ArcadeQrError(
+            "Local file path QR input is disabled in remote HTTP mode. "
+            "Pass the raw 'SGWCMAID...' string or a base64-encoded QR image instead."
+        )
+    if allow_local_file and len(payload) < 512 and "\n" not in payload:
+        candidate_path = Path(payload).expanduser()
+        if candidate_path.is_file():
+            file_size = candidate_path.stat().st_size
+            if file_size > max_image_bytes:
+                raise ArcadeQrError(
+                    f"QR image file exceeds maximum allowed size ({file_size} > {max_image_bytes} bytes)."
+                )
+            decoded = _decode_qr_image_bytes(candidate_path.read_bytes())
+            match = SGWCMAID_RE.search(decoded)
+            if not match:
+                raise ArcadeQrError(
+                    f"Decoded QR content from {candidate_path} does not contain a SGWCMAID code."
+                )
+            return match.group(0)
 
-    # 3. Base64 image data URI or raw base64 payload.
+    # 3. Base64 image data URI or raw base64 payload (enforce size limit before decoding).
     data_uri_match = _DATA_URI_RE.match(payload)
     b64_text = data_uri_match.group(1) if data_uri_match else payload
+    compact_b64 = re.sub(r"\s+", "", b64_text)
+    padding = 2 if compact_b64.endswith("==") else (1 if compact_b64.endswith("=") else 0)
+    estimated_bytes = (len(compact_b64) * 3) // 4 - padding
+    if estimated_bytes > max_image_bytes:
+        raise ArcadeQrError(
+            f"Base64 QR image exceeds maximum allowed size (estimated {estimated_bytes} > {max_image_bytes} bytes)."
+        )
     try:
-        image_bytes = base64.b64decode(re.sub(r"\s+", "", b64_text), validate=True)
+        image_bytes = base64.b64decode(compact_b64, validate=True)
     except Exception as exc:
         raise ArcadeQrError(
             "Input is neither a valid 'SGWCMAID...' code, an existing image file path, "
             "nor a valid base64-encoded QR image."
         ) from exc
 
+    if len(image_bytes) > max_image_bytes:
+        raise ArcadeQrError(
+            f"Decoded QR image exceeds maximum allowed size ({len(image_bytes)} > {max_image_bytes} bytes)."
+        )
     decoded = _decode_qr_image_bytes(image_bytes)
     match = SGWCMAID_RE.search(decoded)
     if not match:
@@ -205,10 +317,14 @@ class ArcadeQrAdapter(ScoreAdapter):
         store: SQLiteStore | None = None,
         credentials_path: Path | str | None = None,
         default_account_key: str = "arcade_qr:default",
+        allow_local_file: bool = True,
+        max_image_bytes: int = DEFAULT_MAX_QR_IMAGE_BYTES,
     ) -> None:
         self.store = store
         self.credentials_path = Path(credentials_path) if credentials_path is not None else None
         self.default_account_key = default_account_key
+        self.allow_local_file = allow_local_file
+        self.max_image_bytes = max_image_bytes
         if self.store is not None:
             self._ensure_sqlite_table()
 
@@ -348,25 +464,44 @@ class ArcadeQrAdapter(ScoreAdapter):
         client = maimai_mod.MaimaiClient()
         provider = arcade_provider_cls()
         player_identifier_cls = getattr(maimai_mod, "PlayerIdentifier", None)
+        using_saved_credentials = qr_payload is None
 
-        if qr_payload is not None:
-            code = extract_sgwcmaid_code(qr_payload)
-            identifier = await client.identifiers(code, provider=provider)
-            creds = getattr(identifier, "credentials", None)
-            if creds:
-                self.save_credentials(account_key, creds)
-        else:
-            saved_creds = self.load_credentials(account_key)
-            if saved_creds is None:
-                raise ArcadeQrError(
-                    f"No saved arcade credentials found for {account_key!r}. "
-                    "Provide a 'SGWCMAID...' QR code string or QR image path to authenticate."
+        async def _fetch(active_client: Any) -> Any:
+            if not using_saved_credentials:
+                assert qr_payload is not None
+                code = extract_sgwcmaid_code(
+                    qr_payload,
+                    allow_local_file=self.allow_local_file,
+                    max_image_bytes=self.max_image_bytes,
                 )
-            if player_identifier_cls is None:
-                raise ArcadeDependencyError("Installed 'maimai_py' module lacks PlayerIdentifier.")
-            identifier = player_identifier_cls(credentials=saved_creds)
+                identifier = await active_client.identifiers(code, provider=provider)
+                creds = getattr(identifier, "credentials", None)
+                if creds:
+                    self.save_credentials(account_key, creds)
+            else:
+                saved_creds = self.load_credentials(account_key)
+                if saved_creds is None:
+                    raise ArcadeQrError(
+                        f"No saved arcade credentials found for {account_key!r}. "
+                        "Provide a 'SGWCMAID...' QR code string or QR image path to authenticate."
+                    )
+                if player_identifier_cls is None:
+                    raise ArcadeDependencyError("Installed 'maimai_py' module lacks PlayerIdentifier.")
+                identifier = player_identifier_cls(credentials=saved_creds)
 
-        raw_scores_obj = await client.scores(identifier, provider=provider)
+            try:
+                return await active_client.scores(identifier, provider=provider)
+            except Exception as exc:
+                if using_saved_credentials and _is_auth_credential_error(exc):
+                    self.clear_credentials(account_key)
+                    raise ArcadeQrError(
+                        f"Saved arcade credentials for {account_key!r} appear expired or invalid "
+                        f"({type(exc).__name__}). Local credentials were cleared; "
+                        "please rescan and pass a fresh 'SGWCMAID...' QR code."
+                    ) from exc
+                raise
+
+        raw_scores_obj = await _run_with_client_cleanup(client, _fetch)
         raw_scores = (
             raw_scores_obj.scores
             if hasattr(raw_scores_obj, "scores")
@@ -459,5 +594,6 @@ __all__ = [
     "ArcadeDependencyError",
     "ArcadeQrAdapter",
     "ArcadeQrError",
+    "DEFAULT_MAX_QR_IMAGE_BYTES",
     "extract_sgwcmaid_code",
 ]

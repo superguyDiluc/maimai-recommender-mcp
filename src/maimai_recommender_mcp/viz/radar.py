@@ -27,6 +27,7 @@ import re
 import subprocess
 import unicodedata
 from dataclasses import dataclass
+from functools import lru_cache
 from typing import Any
 
 from maimai_recommender_mcp.schema import TalentDimension, TalentTreeReport
@@ -661,8 +662,47 @@ def render_talent_radar_svg(report: TalentTreeReport) -> str:
     return "\n".join(parts)
 
 
-def _discover_cjk_font_path() -> str | None:
-    """Auto-discover an installed CJK font path on Linux/macOS/Windows."""
+def _is_likely_cjk_font(path: str) -> bool:
+    """Reject known Latin-only fallback fonts to prevent rendering tofu squares for CJK text."""
+    name = os.path.basename(path).lower()
+    if any(
+        marker in name
+        for marker in (
+            "cjk",
+            "han",
+            "wqy",
+            "droidsansfallback",
+            "pingfang",
+            "msyh",
+            "yahei",
+            "hiragino",
+            "heiti",
+            "song",
+            "ming",
+            "uming",
+            "ukai",
+            "simsun",
+            "simhei",
+            "sarasa",
+            "lxgw",
+            "misans",
+            "harmonyos",
+        )
+    ):
+        return True
+    if any(
+        latin in name
+        for latin in ("dejavu", "liberation", "freesans", "freefont", "urw", "nimbus", "cantarell")
+    ):
+        return False
+    if "notosans" in name and not any(tag in name for tag in ("cjk", "sc", "tc", "jp")):
+        return False
+    return True
+
+
+@lru_cache(maxsize=1)
+def _discover_system_cjk_font_path() -> str | None:
+    """Cached auto-discovery of an installed CJK font (never falls back to Latin-only fonts)."""
     for path in _LINUX_CJK_FONT_CANDIDATES:
         if os.path.isfile(path):
             return path
@@ -675,14 +715,25 @@ def _discover_cjk_font_path() -> str | None:
             check=False,
         )
         candidate = proc.stdout.strip()
-        if candidate and os.path.isfile(candidate):
+        if candidate and os.path.isfile(candidate) and _is_likely_cjk_font(candidate):
             return candidate
     except (OSError, subprocess.SubprocessError):
         pass
-    for path in _LINUX_LATIN_FONT_CANDIDATES:
-        if os.path.isfile(path):
-            return path
     return None
+
+
+def clear_font_cache() -> None:
+    """Clear the cached CJK font discovery result (useful for tests)."""
+    _discover_system_cjk_font_path.cache_clear()
+
+
+def _discover_cjk_font_path(font_path: str | None = None) -> str | None:
+    """Return custom `font_path` if provided and readable, else cached system CJK font."""
+    if font_path:
+        cleaned = font_path.strip()
+        if cleaned and os.path.isfile(cleaned):
+            return cleaned
+    return _discover_system_cjk_font_path()
 
 
 def _load_pil_font(image_font_cls: Any, font_path: str | None, size: int) -> Any:
@@ -715,8 +766,15 @@ def _draw_dashed_circle(
         angle += step
 
 
-def _render_png_with_pillow(report: TalentTreeReport) -> bytes | None:
-    """Render a 2x supersampled PNG with Pillow; returns `None` if Pillow is absent."""
+def _render_png_with_pillow(
+    report: TalentTreeReport,
+    *,
+    font_path: str | None = None,
+) -> bytes | None:
+    """Render a 2x supersampled PNG with Pillow; returns `None` if Pillow or CJK font is absent."""
+    resolved_font = _discover_cjk_font_path(font_path)
+    if resolved_font is None:
+        return None
     try:
         from PIL import Image, ImageDraw, ImageFilter, ImageFont
     except ImportError:
@@ -730,17 +788,16 @@ def _render_png_with_pillow(report: TalentTreeReport) -> bytes | None:
     base_radius, label_font_pt, value_font_pt = _effective_radius_and_label_font(dim_count)
     radius = base_radius * scale
 
-    font_path = _discover_cjk_font_path()
-    f_eyebrow = _load_pil_font(ImageFont, font_path, 11 * scale)
-    f_title = _load_pil_font(ImageFont, font_path, 20 * scale)
-    f_rating = _load_pil_font(ImageFont, font_path, 12 * scale)
-    f_chip_lg = _load_pil_font(ImageFont, font_path, 14 * scale)
-    f_chip_sm = _load_pil_font(ImageFont, font_path, 10 * scale)
-    f_meta = _load_pil_font(ImageFont, font_path, 11 * scale)
-    f_tick = _load_pil_font(ImageFont, font_path, 9 * scale)
-    f_label = _load_pil_font(ImageFont, font_path, int(round(label_font_pt * scale)))
-    f_value = _load_pil_font(ImageFont, font_path, int(round(value_font_pt * scale)))
-    f_pill = _load_pil_font(ImageFont, font_path, 11 * scale)
+    f_eyebrow = _load_pil_font(ImageFont, resolved_font, 11 * scale)
+    f_title = _load_pil_font(ImageFont, resolved_font, 20 * scale)
+    f_rating = _load_pil_font(ImageFont, resolved_font, 12 * scale)
+    f_chip_lg = _load_pil_font(ImageFont, resolved_font, 14 * scale)
+    f_chip_sm = _load_pil_font(ImageFont, resolved_font, 10 * scale)
+    f_meta = _load_pil_font(ImageFont, resolved_font, 11 * scale)
+    f_tick = _load_pil_font(ImageFont, resolved_font, 9 * scale)
+    f_label = _load_pil_font(ImageFont, resolved_font, int(round(label_font_pt * scale)))
+    f_value = _load_pil_font(ImageFont, resolved_font, int(round(value_font_pt * scale)))
+    f_pill = _load_pil_font(ImageFont, resolved_font, 11 * scale)
 
     # Vertical gradient backdrop.
     img = Image.new("RGBA", (w, h), (*_hex_to_rgb(COLOR_BG_TOP), 255))
@@ -1056,24 +1113,35 @@ def _render_png_with_cairosvg(report: TalentTreeReport) -> bytes | None:
     return cairosvg.svg2png(bytestring=svg_bytes, scale=2.0)
 
 
-def render_talent_radar_png(report: TalentTreeReport) -> bytes | None:
-    """Render the talent tree radar chart as PNG bytes if Pillow or cairosvg is installed.
+def render_talent_radar_png(
+    report: TalentTreeReport,
+    *,
+    font_path: str | None = None,
+) -> bytes | None:
+    """Render the talent tree radar chart as PNG bytes if Pillow/cairosvg and a CJK font exist.
 
-    Returns `None` cleanly when neither optional backend is available.
+    Returns `None` cleanly when no CJK font or PNG backend is available so callers can
+    fall back to crisp vector SVG without tofu squares.
     """
-    png = _render_png_with_pillow(report)
+    if _discover_cjk_font_path(font_path) is None:
+        return None
+    png = _render_png_with_pillow(report, font_path=font_path)
     if png is not None:
         return png
     return _render_png_with_cairosvg(report)
 
 
-def render_talent_radar(report: TalentTreeReport) -> tuple[bytes, str]:
+def render_talent_radar(
+    report: TalentTreeReport,
+    *,
+    font_path: str | None = None,
+) -> tuple[bytes, str]:
     """Render radar chart returning `(image_bytes, mime_type)`.
 
-    Prefers `"image/png"` when Pillow or cairosvg is installed; otherwise falls back
-    cleanly to UTF-8 encoded `"image/svg+xml"` so MCP `ImageContent` always succeeds.
+    Prefers `"image/png"` when Pillow or cairosvg AND a CJK font are available;
+    otherwise falls back cleanly to UTF-8 encoded `"image/svg+xml"`.
     """
-    png = render_talent_radar_png(report)
+    png = render_talent_radar_png(report, font_path=font_path)
     if png:
         return png, "image/png"
     svg = render_talent_radar_svg(report)
@@ -1081,6 +1149,7 @@ def render_talent_radar(report: TalentTreeReport) -> tuple[bytes, str]:
 
 
 __all__ = [
+    "clear_font_cache",
     "render_talent_radar",
     "render_talent_radar_png",
     "render_talent_radar_svg",

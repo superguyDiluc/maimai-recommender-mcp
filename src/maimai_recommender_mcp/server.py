@@ -301,7 +301,7 @@ def create_server(
         ] = True,
     ) -> list[mt.TextContent | mt.ImageContent]:
         try:
-            text, _report, image_payload = _svc().get_player_talent_tree(
+            text, _report, image_payload = await _svc().get_player_talent_tree_async(
                 account=account,
                 render_chart=render_chart,
             )

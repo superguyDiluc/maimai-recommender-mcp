@@ -39,6 +39,10 @@ class Settings(BaseSettings):
 
     enable_lxns_aliases: bool = True
 
+    radar_font_path: str | None = None
+    qr_allow_local_file: bool | None = None
+    qr_max_image_bytes: int = Field(default=5 * 1024 * 1024, ge=1024, le=50 * 1024 * 1024)
+
     network_mode: Literal["auto", "direct", "proxy_all"] = "auto"
     overseas_proxy: str | None = None
 
@@ -63,6 +67,7 @@ class Settings(BaseSettings):
         "diving_fish_import_token",
         "lxns_friend_code",
         "lxns_api_token",
+        "radar_font_path",
         "overseas_proxy",
         "mcp_auth_token",
         mode="before",
@@ -72,6 +77,13 @@ class Settings(BaseSettings):
         if isinstance(value, str) and not value.strip():
             return None
         return value.strip() if isinstance(value, str) else value
+
+    @field_validator("qr_allow_local_file", mode="before")
+    @classmethod
+    def _empty_bool_to_none(cls, value: object) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return None
+        return value
 
     @field_validator("default_provider", "lxns_token_type", "network_mode", mode="before")
     @classmethod
@@ -103,6 +115,7 @@ class Settings(BaseSettings):
         "stats_ttl_sec",
         "tags_ttl_sec",
         "aliases_ttl_sec",
+        "qr_max_image_bytes",
         mode="before",
     )
     @classmethod
@@ -125,6 +138,13 @@ class Settings(BaseSettings):
     @property
     def peer_snapshots_dir(self) -> Path:
         return self.data_dir / "peer_snapshots"
+
+    @property
+    def effective_qr_allow_local_file(self) -> bool:
+        """Allow local file paths for QR input by default in stdio, disable in streamable-http."""
+        if self.qr_allow_local_file is not None:
+            return self.qr_allow_local_file
+        return self.mcp_transport != "streamable-http"
 
     @property
     def default_account_key(self) -> str:

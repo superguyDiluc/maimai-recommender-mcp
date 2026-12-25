@@ -286,6 +286,8 @@ class RecommenderService:
         self.arcade_qr = arcade_qr or ArcadeQrAdapter(
             store=self.store,
             credentials_path=self.settings.data_dir / "arcade_credentials.json",
+            allow_local_file=self.settings.effective_qr_allow_local_file,
+            max_image_bytes=self.settings.qr_max_image_bytes,
         )
 
         self.registry = AdapterRegistry()
@@ -396,7 +398,32 @@ class RecommenderService:
 
         image_payload: tuple[bytes, str] | None = None
         if render_chart:
-            image_payload = render_talent_radar(report)
+            image_payload = render_talent_radar(
+                report,
+                font_path=self.settings.radar_font_path,
+            )
+
+        md = _format_talent_tree_markdown(report)
+        return md, report, image_payload
+
+    async def get_player_talent_tree_async(
+        self,
+        *,
+        account: str | None = None,
+        render_chart: bool = True,
+    ) -> tuple[str, TalentTreeReport, tuple[bytes, str] | None]:
+        """Compute 7-axis talent tree report and render radar PNG/SVG off the event loop."""
+        _account_key, snapshot, charts = self._require_snapshot_and_charts(account)
+        profile = self.talent_engine.build_profile(snapshot, charts)
+        report = profile.report
+
+        image_payload: tuple[bytes, str] | None = None
+        if render_chart:
+            image_payload = await asyncio.to_thread(
+                render_talent_radar,
+                report,
+                font_path=self.settings.radar_font_path,
+            )
 
         md = _format_talent_tree_markdown(report)
         return md, report, image_payload
