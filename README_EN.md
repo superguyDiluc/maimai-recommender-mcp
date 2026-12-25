@@ -17,6 +17,7 @@
   <img src="https://img.shields.io/badge/MCP-2.0%2B-6366F1?style=flat-square&logoColor=white" alt="MCP 2.0+" />
   <img src="https://img.shields.io/badge/Data-DivingFish%20%7C%20LXNS%20%7C%20DXRating-0EA5E9?style=flat-square" alt="Data Sources" />
   <img src="https://img.shields.io/badge/Tests-132%20passed-22C55E?style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="License: MIT" />
 </p>
 
 </div>
@@ -45,6 +46,7 @@
 - [📦 Quick Start (Install & Configure)](#setup)
 - [🔗 Connect to Muse](#muse)
 - [🧩 Advanced & Developer Notes](#advanced)
+- [📄 Credits, License & Disclaimer](#license-disclaimer)
 
 ---
 
@@ -255,3 +257,29 @@ uv run pytest -v
 ```
 
 </details>
+
+---
+
+<a id="license-disclaimer"></a>
+## 📄 Credits, License & Disclaimer
+
+### Data Sources & Acknowledgements
+
+- **Data from [DXRating](https://dxrating.net)** ([`gekichumai/dxrating`](https://github.com/gekichumai/dxrating)): community chart style tags and song aliases.
+- **[Diving-Fish Prober](https://www.diving-fish.com/maimaidx/prober/)**: song catalog constants, fitted difficulties (`fit_diff`), global score distributions, and score sync APIs.
+- **[LXNS Prober](https://maimai.lxns.net/)**: CN score lookup and sync APIs.
+- **[`TrueRou/maimai.py`](https://github.com/TrueRou/maimai.py)** (Apache-2.0): optional dependency (`--extra qr`) for CN arcade QR score sync.
+
+### Copyright & Unofficial Notice
+
+- All **maimai DX** song titles, chart metadata, game assets, and trademarks belong to **SEGA** and their respective rights holders.
+- This project is an unofficial fan-made utility and is not affiliated with SEGA or Wahlap Technology.
+
+### Usage Compliance & Privacy Notice
+
+- **Open-source license vs. platform Terms of Service**: While the optional CN arcade QR sync (`--extra qr`) is fully compliant under open-source licenses, it interacts with non-public arcade endpoints. It is strictly intended for **personal use to sync your own scores only** — do not use it for bulk scraping or public proxy services.
+- Keep your personal tokens in `.env` and any locally cached credentials in SQLite private and secure.
+
+### License
+
+This project's source code is licensed under the **[MIT License](LICENSE)**.

@@ -17,6 +17,7 @@
   <img src="https://img.shields.io/badge/MCP-2.0%2B-6366F1?style=flat-square&logoColor=white" alt="MCP 2.0+" />
   <img src="https://img.shields.io/badge/Data-水鱼%20%7C%20落雪%20%7C%20DXRating-0EA5E9?style=flat-square" alt="Data Sources" />
   <img src="https://img.shields.io/badge/Tests-132%20passed-22C55E?style=flat-square" alt="Tests" />
+  <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="License: MIT" />
 </p>
 
 </div>
@@ -45,6 +46,7 @@
 - [📦 快速上手（安装与配置）](#setup)
 - [🔗 接入 Muse 教程](#muse)
 - [🧩 进阶与开发者说明](#advanced)
+- [📄 鸣谢、协议与免责声明](#license-disclaimer)
 
 ---
 
@@ -261,3 +263,29 @@ uv run pytest -v
 ```
 
 </details>
+
+---
+
+<a id="license-disclaimer"></a>
+## 📄 鸣谢、协议与免责声明
+
+### 数据来源与致谢
+
+- **Data from [DXRating](https://dxrating.net)**（[`gekichumai/dxrating`](https://github.com/gekichumai/dxrating)）：提供社区谱面风格标签与曲目别名数据。
+- **[水鱼查分器（Diving-Fish）](https://www.diving-fish.com/maimaidx/prober/)**：提供曲库定数、拟合定数与全网成绩分布统计，以及公开查分/成绩同步接口。
+- **[落雪咖啡屋（LXNS）](https://maimai.lxns.net/)**：提供国服查分与成绩同步接口。
+- **[`TrueRou/maimai.py`](https://github.com/TrueRou/maimai.py)**（Apache-2.0）：作为可选依赖（`--extra qr`）支持国服二维码导分能力。
+
+### 版权与非官方声明
+
+- 舞萌 DX（maimai DX）相关的曲目名称、谱面信息、游戏机制与商标版权均归 **SEGA** 及各自原版权方所有。
+- 本项目为非官方粉丝辅助工具，与 SEGA 或华立科技无任何官方关联。
+
+### 使用合规与隐私提示
+
+- **请区分开源协议与平台服务条款**：国服登录二维码导分功能（`--extra qr`）在开源协议上完全合规，但其面向的是非公开机台接口，**仅限个人自用同步本人成绩**，切勿将其用于批量抓取、高频刷接口或对外提供公开代理服务。
+- 请妥善保管 `.env` 中的个人 Token、API 密钥以及本地 SQLite 中保存的凭证文件，避免泄露。
+
+### 开源协议
+
+本项目源代码基于 **[MIT License](LICENSE)** 开源。
