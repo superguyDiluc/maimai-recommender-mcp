@@ -2,9 +2,9 @@
 
 # 🎯 maimai-recommender-mcp
 
-**Personalized Push-Song Recommendation & Analytics Extension MCP Server for maimai DX**
+**Personal maimai DX Rating-Push Coach · MCP Extension**
 
-*面向舞萌 DX（maimai DX）的个性化上分推荐与能力分析扩展层 MCP Server。*
+*舞萌 DX（maimai DX）私人上分教练 · AI 推分扩展插件*
 
 <p>
   <a href="README.md">简体中文</a>
@@ -14,9 +14,8 @@
 
 <p>
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
-  <img src="https://img.shields.io/badge/MCP-2.0%2B-6366F1?style=flat-square" alt="MCP 2.0+" />
-  <img src="https://img.shields.io/badge/Transport-stdio%20%7C%20Streamable%20HTTP-0EA5E9?style=flat-square" alt="Transport" />
-  <img src="https://img.shields.io/badge/Storage-SQLite%20(WAL)-003B57?style=flat-square&logo=sqlite&logoColor=white" alt="SQLite" />
+  <img src="https://img.shields.io/badge/MCP-2.0%2B-6366F1?style=flat-square&logoColor=white" alt="MCP 2.0+" />
+  <img src="https://img.shields.io/badge/Data-DivingFish%20%7C%20LXNS%20%7C%20DXRating-0EA5E9?style=flat-square" alt="Data Sources" />
   <img src="https://img.shields.io/badge/Tests-127%20passed-22C55E?style=flat-square" alt="Tests" />
 </p>
 
@@ -24,77 +23,88 @@
 
 ---
 
+<a id="overview"></a>
 ## ✨ Overview / 双语简介
 
-- **English**: `maimai-recommender-mcp` is an extension-layer MCP server crafted for **Muse** and any MCP-compatible AI agent. Designed to run alongside a base lookup MCP (such as [`antinomie1/maimai-mcp`](https://github.com/antinomie1/maimai-mcp)), it answers the question every player asks at the arcade: ***"Given my current B50 and personal playstyle, what charts should I play next to gain Rating fastest?"***
-- **中文**：推荐与基础查分 MCP（如 `antinomie1/maimai-mcp`）并行挂载至 Muse。基础层负责查分与 B50 出图，本扩展层专注提供 **六维个人天赋树雷达图**、**同分段高频 B50 参考** 与 **每 `0.1` 定数独立分档个性化推分**。
+- **English**: A personal **maimai DX** rating-push plugin for **Muse** or any MCP-compatible AI assistant. Pair it with a base lookup plugin (such as [`antinomie1/maimai-mcp`](https://github.com/antinomie1/maimai-mcp)) for B50 images and score lookup, while this extension answers the practical arcade question: ***"Given my current skill and playstyle, what songs should I play next to gain Rating fastest?"***
+- **中文**：给 **Muse** 或任意 MCP 兼容 AI 装上的舞萌 DX 上分教练插件，负责画出你的六维能力雷达图、一键抄同分段 B50 作业，并按定数分档推荐最贴合你手感的吃分歌单。
 
-> [!IMPORTANT]
-> **Strict Difficulty Isolation (First Principle)**
-> - **Official constant `ds`** is used **exclusively** for real Rating and net-gain arithmetic (`Decimal` floor, matching in-game math 1:1).
-> - **Personal perceived difficulty `personal_diff`** adjusts Diving-Fish `fit_diff` using your strengths/weaknesses (lower for strengths, higher for weaknesses) and is used **exclusively** for ranking and chart-fit explanations — never polluting official Rating calculations.
+> [!TIP]
+> **Accurate In-Game Math, Personalized Song Picking**
+> - **Rating gains** are always calculated strictly from **official chart constants**, matching in-game `SS+ / SSS / SSS+` gains down to the exact point.
+> - **Song rankings** combine real community difficulty with your personal strengths and weaknesses — boosting charts that fit your hands and avoiding ones that trip you up, without ever distorting real Rating math.
 
 ---
 
-## 🚀 Key Highlights
+## 📑 Table of Contents
 
-| Module | What It Delivers |
+- [✨ Overview / 双语简介](#overview)
+- [🚀 Key Features](#features)
+- [💬 Example Output](#preview)
+- [🛠️ What Your AI Can Do (6 Tools)](#tools)
+- [📦 Quick Start (Install & Configure)](#setup)
+- [🔗 Connect to Muse](#muse)
+- [🧩 Advanced & Developer Notes](#advanced)
+
+---
+
+<a id="features"></a>
+## 🚀 Key Features
+
+| Feature | How It Helps You |
 | :--- | :--- |
-| **🕸️ 6-Axis Talent Tree & Radar Chart** | Computes 6 universal Layer-1 axes from 100%-coverage chart attributes (`tap`, `slide`, `hold_touch`, `break`, `notes`, `bpm`) + Layer-2 DXRating community style tags, and renders a **2× supersampled dark-card PNG radar chart** (pure-Python SVG fallback included). |
-| **📊 Independent per-`0.1`-`ds` Tier Recommender** | Zero black-box weights and zero low-`ds` crowding. Each `0.1` tier independently runs **Net-Gain Filter → Global High-Rank (SSS/SSS+) Recall → `personal_diff` Rerank**. Supports humanized **`auto` step-ladder bounds** (e.g., `10000 → 15000` decomposes into realistic milestones with controlled small-stretch) and **`custom` ranges**. |
-| **👥 One-Click Peer B50 Reference** | Aggregates **L2 public peer accounts** and **L3 static 500-Rating bucket snapshots** (with mathematically clamped L1 global fallback when unconfigured) into B35/B15 staple lists annotated with your completion status and potential Rating gain. |
-| **🔌 Canonical Schema & Multi-Source Adapters** | Unified `CanonicalChart` / `CanonicalScore` models decouple core engines from external APIs. Ships with **Diving-Fish, DXRating, LXNS, and CN `SGWCMAID` Arcade QR** adapters, plus offline SQLite persistence for latest scores, blacklists, peer groups, and arcade playlists. |
+| **🕸️ Personal Talent Radar Chart** | Evaluates your played charts across **6 core skill axes** (Tap / Slide / Hold & Touch / Break Consistency / Stamina / BPM Speed) plus community style tags, and generates a crisp circular **PNG radar chart** showing your strengths and weaknesses at a glance. |
+| **📊 Tiered Push Lists (No Low-Level Clutter)** | Groups recommendations cleanly by every **`0.1` constant tier**, picking widely favored high-clear-rate songs first and re-ordering them for your playstyle — with exact `SSS` / `SSS+` Rating gains shown for every chart.<br>• **Auto Step-Ladder**: Tell the AI *"I want to reach 15000"* — even if you're at 10000, it breaks the goal into realistic near-term milestones with gentle stretch tiers instead of throwing impossible charts at you.<br>• **Custom Range**: Ask directly for any range (e.g. *"only 13.6–13.8 new songs"*). |
+| **👥 One-Click Peer B50 Staples** | See which B35 & B15 songs players in your target Rating bracket rely on most, annotated against your own scores (**In B50 / Ready to Patch / Unplayed**). Add public friend accounts to follow their picks, or use built-in global data right out of the box. |
+| **🔌 Multi-Platform Sync & Memory** | Syncs scores from **Diving-Fish**, **LXNS**, or **CN arcade login QR**, saving your latest snapshot locally for instant offline queries. Block charts or chart styles you dislike and save push playlists for your next arcade session. |
 
 ---
 
-## 🧩 Architecture
+<a id="preview"></a>
+## 💬 Example Output
 
-```mermaid
-flowchart LR
-    Agent["Muse / MCP Client"] --> Base["Base MCP: maimai-mcp\nLookup / B50 Card / Plates"]
-    Agent --> Ext["Extension MCP: maimai-recommender-mcp\nTalent Radar / Peer B50 / Tiered Push"]
+Ask your AI **"I'm at 14300, recommend songs to push toward 15000"**:
 
-    subgraph Adapters["Channel Adapters (Canonical Schema)"]
-        A1["DivingFishAdapter\nCatalog / fit_diff / Stats / Scores"]
-        A2["DXRatingAdapter\n21 Community Tags / Aliases"]
-        A3["LxnsAdapter\nLXNS Catalog / B50 / Scores"]
-        A4["ArcadeQrAdapter\nCN SGWCMAID QR Sync"]
-    end
+```text
+B35 Floor: 287 | B15 Floor: 285 | Stage Target: 15000 | Range: 13.1 ~ 13.8
 
-    subgraph Core["Local Store & Core Engines"]
-        DB[("SQLite (WAL)\nMerged Charts / Offline Scores\nPeers / Blacklist / Playlists")]
-        E1["TalentTreeEngine\n6-Axis Radar + personal_diff"]
-        E2["PeerB50Engine\nL1 / L2 / L3 Peer Aggregation"]
-        E3["TierRecommenderEngine\nStep-Ladder + 0.1-ds Recall/Rerank"]
-        Viz["viz/radar.py\n2x PNG / SVG Renderer"]
-    end
+[13.8 Tier] 🟠 Gentle Stretch
+1. OMAKENO Stroke [MAS DX / B35] — Unplayed | Official 13.8 / Global 13.32 / For You 12.72 | Global SSS+ 56%
+   🎯 Net Gain: SS+ +2 | SSS +11 | SSS+ +23
 
-    A1 & A2 & A3 & A4 --> DB
-    DB <--> E1 & E2 & E3
-    E1 --> E3
-    E1 --> Viz
-    E2 --> E3
-    Ext <--> Core
+[13.7 Tier] 🟠 Gentle Stretch
+1. CiRCLE CAMPAiGN [MAS DX / B15] — Unplayed | Official 13.7 / Global 13.27 / For You 12.68 | Global SSS+ 60%
+   🎯 Net Gain: SS+ +2 | SSS +10 | SSS+ +23
+
+[13.3 Tier] 🔵 Core Push
+1. ローリンガール [MAS DX / B15] — Current 100.00% (Quick Patch) | Official 13.3 / Global 12.86 / For You 12.22
+   🎯 Net Gain: SSS+ +12 (only 0.50% away)
 ```
 
 ---
 
-## 🛠️ Registered MCP Tools (6)
+<a id="tools"></a>
+## 🛠️ What Your AI Can Do (6 Tools)
 
-| Feature Area | Tool Name | Purpose |
+Just chat naturally — your AI picks the right tool automatically:
+
+| Try Asking… | Tool | What It Does |
 | :--- | :--- | :--- |
-| **Talent Radar** | `get_player_talent_tree` | 6-axis ability scores, DXRating tag offsets, B35/B15 floor diagnostics, and attached PNG/SVG radar `ImageContent`. |
-| **Peer B50 Staples** | `get_peer_b50_reference` | High-frequency B35/B15 reference list for a 500-Rating bucket annotated against your latest persisted snapshot. |
-| **Tiered Push List** | `recommend_by_ds_tiers` | Per-`0.1`-`ds` two-stage recall & rerank recommender (`auto` step-ladder or `custom` `ds_min`..`ds_max`; `all` / `patch` / `anti_weakness` focus). |
-| **Single-Chart Audit** | `explain_chart_fit` | Deep breakdown of `ds`, `fit_diff`, `personal_diff`, personal dividend, matched tags, and exact official `SS+/SSS/SSS+` net gains. |
-| **Score & Catalog Sync** | `sync_player_data` | Updates & persists latest scores offline (Diving-Fish / LXNS / CN `SGWCMAID` QR) and refreshes catalog cache on demand. |
-| **Preferences & Memory** | `manage_user_prefs` | Manages L2 public peers (`add_peer` / `refresh_peers`), chart/tag blacklists, and arcade playlists. |
+| *"Show my maimai talent radar chart"* | `get_player_talent_tree` | Analyzes your 6-axis strengths/weaknesses, B35/B15 floors, and returns a circular radar image. |
+| *"Recommend songs to reach 15000"*<br>*"Show only 13.7–13.8 B15 charts"* | `recommend_by_ds_tiers` | Builds per-`0.1` tiered push lists (auto step-ladder, custom range, quick-patch, or weakness-training modes). |
+| *"What B50 songs do 14500 players play?"* | `get_peer_b50_reference` | Generates high-frequency B35/B15 reference staples for any 500-Rating bracket with your status attached. |
+| *"Is song XXX good for me to push?"* | `explain_chart_fit` | Single-chart checkup showing official vs. global vs. personal difficulty and exact Rating gains per rank. |
+| *"Sync my latest Diving-Fish / LXNS scores"*<br>*"Update my scores with this CN QR"* | `sync_player_data` | Pulls and saves your latest scores and song catalog locally. |
+| *"Never recommend this song again"*<br>*"Add friend xxx as a peer / save playlist"* | `manage_user_prefs` | Manages blocked songs/tags, reference peer accounts, and arcade push playlists. |
 
 ---
 
-## 📦 Installation & Configuration
+<a id="setup"></a>
+## 📦 Quick Start (Install & Configure)
 
 Requires **Python 3.11+** and [`uv`](https://docs.astral.sh/uv/).
+
+### Step 1: Clone & Install
 
 ```bash
 git clone https://github.com/superguyDiluc/maimai-recommender-mcp.git
@@ -103,36 +113,39 @@ uv sync
 ```
 
 <details>
-<summary><strong>Optional: CN Arcade QR Login Sync (<code>maimai-py</code>)</strong></summary>
+<summary><strong>Optional: Enable CN Arcade Login QR Sync (<code>maimai-py</code>)</strong></summary>
 
 ```bash
 uv sync --extra qr
 ```
 
-> `httpx` is pinned to `>=0.28.0,<0.29.0` for compatibility with `maimai-py==1.7.0`. Raw `SGWCMAID...` strings work out of the box; for QR **image** decoding, also install `opencv-python-headless` or `pyzbar`.
+> Lets you sync scores using a CN arcade login QR string. To decode QR **images** automatically, also install `opencv-python-headless` or `pyzbar`.
 
 </details>
 
-### Environment Variables (`.env`)
+### Step 2: Add Your Prober Account (`.env`)
 
-Copy `.env.example` to `.env`:
+Copy `.env.example` to `.env` and fill in your preferred score tracker:
 
-| Variable | Recommended | Default | Description |
+| Variable | Recommended | Default | Purpose |
 | :--- | :---: | :--- | :--- |
 | `DEFAULT_PROVIDER` | Optional | `diving_fish` | `diving_fish` or `lxns` |
-| `DIVING_FISH_USERNAME` | Yes | — | Diving-Fish username (public B50) |
-| `DIVING_FISH_IMPORT_TOKEN` | Yes | — | Diving-Fish Import Token (full records for `patch` & accurate profiling) |
-| `LXNS_FRIEND_CODE` | Optional | — | LXNS friend code |
-| `LXNS_API_TOKEN` | Optional | — | LXNS developer/personal API token |
-| `MCP_TRANSPORT` | Optional | `stdio` | `stdio` or `streamable-http` |
-| `MCP_HOST` / `MCP_PORT` | Optional | `127.0.0.1` / `8765` | Bind host & port for `streamable-http` |
-| `DATA_DIR` | Optional | `~/.local/share/maimai-recommender-mcp` | SQLite DB & L3 snapshots directory |
+| `DIVING_FISH_USERNAME` | Yes | — | Your Diving-Fish username (public B50) |
+| `DIVING_FISH_IMPORT_TOKEN` | Yes | — | Diving-Fish Import Token (unlocks full history for quick-patch lists & sharper profiling) |
+| `LXNS_FRIEND_CODE` | Optional | — | Your LXNS friend code |
+| `LXNS_API_TOKEN` | Optional | — | Your LXNS API token |
+| `MCP_TRANSPORT` | Optional | `stdio` | `stdio` (local) or `streamable-http` (remote) |
+| `MCP_HOST` / `MCP_PORT` | Optional | `127.0.0.1` / `8765` | Host and port for HTTP mode |
+| `DATA_DIR` | Optional | `~/.local/share/maimai-recommender-mcp` | Local folder for saved scores, playlists, and cache |
 
 ---
 
-## 🔗 Muse Integration
+<a id="muse"></a>
+## 🔗 Connect to Muse
 
-### Option A: `stdio` (default, recommended locally)
+Works best alongside [`antinomie1/maimai-mcp`](https://github.com/antinomie1/maimai-mcp).
+
+### Option A: Local `stdio` (Recommended)
 
 ```json
 {
@@ -155,7 +168,7 @@ Copy `.env.example` to `.env`:
 }
 ```
 
-### Option B: `streamable-http`
+### Option B: Standalone HTTP Server (For Remote Muse)
 
 ```bash
 MCP_TRANSPORT=streamable-http MCP_HOST=127.0.0.1 MCP_PORT=8765 uv run maimai-recommender-mcp
@@ -171,10 +184,49 @@ MCP_TRANSPORT=streamable-http MCP_HOST=127.0.0.1 MCP_PORT=8765 uv run maimai-rec
 }
 ```
 
-<details>
-<summary><strong>L3 Static Peer Snapshots (<code>${DATA_DIR}/peer_snapshots/</code>)</strong></summary>
+> **First-Time Tip**: Once connected, simply tell your AI **"Sync my maimai data"** — after the initial sync finishes in a few seconds, you're ready to generate radar charts, peer lists, and push plans anytime!
 
-Drop bucket JSON files at `${DATA_DIR}/peer_snapshots/{low}_{high}.json` (e.g., `14000_14500.json`). `PeerB50Engine` automatically detects and fuses them with SQLite L2 peers:
+---
+
+<a id="advanced"></a>
+## 🧩 Advanced & Developer Notes
+
+<details>
+<summary><strong>Expand: System Architecture, Custom Peer Snapshots & Running Tests</strong></summary>
+
+### Architecture
+
+```mermaid
+flowchart LR
+    Agent["Muse / MCP Client"] --> Base["Base MCP\nLookup / B50 Card / Plates"]
+    Agent --> Ext["maimai-recommender-mcp\nTalent Radar / Peer B50 / Tiered Push"]
+
+    subgraph Sources["External Data Sources"]
+        S1["Diving-Fish\nCatalog / Fit Diff / Stats / Scores"]
+        S2["DXRating\nCommunity Style Tags / Aliases"]
+        S3["LXNS\nCatalog / B50 / Scores"]
+        S4["CN Arcade QR\nLogin Code Sync"]
+    end
+
+    subgraph Core["Local Store & Engines"]
+        DB[("Local SQLite\nMerged Charts / Offline Scores\nPeers / Blacklist / Playlists")]
+        E1["Talent Tree Engine\n6-Axis Profile + Personal Difficulty"]
+        E2["Peer Reference Engine\nFriends + Snapshots + Global Fallback"]
+        E3["Tiered Recommender\nAuto Step-Ladder + Per-0.1 Ranking"]
+        Viz["Radar Renderer\nPNG / SVG"]
+    end
+
+    S1 & S2 & S3 & S4 --> DB
+    DB <--> E1 & E2 & E3
+    E1 --> E3
+    E1 --> Viz
+    E2 --> E3
+    Ext <--> Core
+```
+
+### Custom Peer Bracket Snapshots (Optional)
+
+Drop JSON files into `${DATA_DIR}/peer_snapshots/{low}_{high}.json` (e.g., `14000_14500.json`) to supply custom bracket frequencies:
 
 ```json
 {
@@ -190,13 +242,11 @@ Drop bucket JSON files at `${DATA_DIR}/peer_snapshots/{low}_{high}.json` (e.g., 
 }
 ```
 
-</details>
-
----
-
-## 🧪 Development & Tests
+### Development & Tests
 
 ```bash
 uv sync --dev
 uv run pytest -v
 ```
+
+</details>
