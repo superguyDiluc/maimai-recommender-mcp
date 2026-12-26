@@ -12,6 +12,9 @@ import hmac
 import ipaddress
 import json
 import logging
+import re
+import sqlite3
+import ssl
 from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
@@ -21,6 +24,7 @@ import httpx
 import mcp.types as mt
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.shared.exceptions import MCPError
 from mcp.types import ToolAnnotations
 from pydantic import Field
 
@@ -81,53 +85,103 @@ _DOMAIN_ERRORS = (
     DXRatingError,
     LxnsError,
     httpx.HTTPError,
+    ssl.SSLError,
+    sqlite3.Error,
+    KeyError,
     OSError,
 )
+
+_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
+_BEARER_RE = re.compile(r"(?i)(bearer\s+)[^\s\"',;]+")
+_HEADER_SECRET_RE = re.compile(
+    r"(?i)((?:import-token|x-user-token|authorization|api[-_]?token|auth[-_]?token)\s*[:=]\s*[\"']?)[^\s\"',;]+"
+)
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:token|key|api_key|access_token|secret|password|auth)=)[^&\s\"']+"
+)
+_LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{32,}\b")
+_SGWCMAID_SECRET_RE = re.compile(r"\bSGWCMAID[A-Za-z0-9]{12,}\b")
+
+
+def _sanitize_error_message(msg: str) -> str:
+    """Redact credentials, tokens, proxy passwords, and long secret strings from error text."""
+    if not msg:
+        return ""
+    cleaned = _URL_CRED_RE.sub(r"\1***@", msg)
+    cleaned = _BEARER_RE.sub(r"\1***", cleaned)
+    cleaned = _HEADER_SECRET_RE.sub(r"\1***", cleaned)
+    cleaned = _QUERY_SECRET_RE.sub(r"\1***", cleaned)
+    cleaned = _SGWCMAID_SECRET_RE.sub("SGWCMAID***", cleaned)
+    cleaned = _LONG_HEX_RE.sub("***", cleaned)
+    return cleaned
 
 
 def _to_tool_error(exc: Exception) -> ToolError:
     """Convert expected domain, adapter, network, and filesystem errors into actionable `ToolError`s."""
+    detail = _sanitize_error_message(str(exc))
     if isinstance(exc, ValueError):
-        return ToolError(str(exc))
+        return ToolError(detail)
     if isinstance(exc, ArcadeDependencyError):
         return ToolError(
-            f"国服二维码同步缺少可选依赖：{exc}。"
-            "请运行 `uv sync --extra qr`（如需直接识别二维码图片，请再安装 `opencv-python-headless` 或 `pyzbar`）。"
+            f"国服二维码同步缺少可选依赖：{detail}。"
+            "请运行 `uv sync --extra qr`（已内置 `maimai-py` 与 `opencv-python-headless`）。"
         )
     if isinstance(exc, ArcadeQrError):
         return ToolError(
-            f"国服机台二维码同步失败：{exc}。"
+            f"国服机台二维码同步失败：{detail}。"
             "请确认传入的是有效的 `SGWCMAID...` 登录码（或清晰的二维码图片路径/base64），"
-            "且二维码尚未过期后重试。"
+            "且二维码尚未过期；若云主机 IP 被华立拦截，请配置 `ARCADE_PROXY` 后重试。"
         )
     if isinstance(exc, DivingFishError):
         return ToolError(
-            f"水鱼查分器（Diving-Fish）请求失败：{exc}。"
+            f"水鱼查分器（Diving-Fish）请求失败：{detail}。"
             "请检查用户名、隐私设置或 `DIVING_FISH_IMPORT_TOKEN` 配置后重试。"
         )
     if isinstance(exc, DXRatingError):
         return ToolError(
-            f"DXRating 社区标签接口失败：{exc}。"
+            f"DXRating 社区标签接口失败：{detail}。"
             "请检查网络连接稍后重试；已有本地缓存时仍可继续离线分析。"
         )
     if isinstance(exc, LxnsError):
         return ToolError(
-            f"落雪查分器（LXNS）请求失败：{exc}。"
+            f"落雪查分器（LXNS）请求失败：{detail}。"
             "请检查 `LXNS_FRIEND_CODE` / `LXNS_API_TOKEN` 配置与账号隐私设置后重试。"
         )
     if isinstance(exc, httpx.TimeoutException):
         return ToolError(
-            f"外部接口请求超时：{exc}。请检查网络状况后稍后重试。"
+            f"外部接口请求超时：{detail}。请检查网络状况后稍后重试。"
+        )
+    if isinstance(exc, ssl.SSLError):
+        return ToolError(
+            f"SSL/TLS 证书或握手失败：{detail}。"
+            "请检查系统证书或配置 `CUSTOM_CA_BUNDLE` / `SSL_CERT_FILE` / `OVERSEAS_PROXY`。"
         )
     if isinstance(exc, httpx.HTTPError):
         return ToolError(
-            f"外部接口网络错误：{exc}。请检查网络连接或稍后重试。"
+            f"外部接口网络错误：{detail}。请检查网络连接或稍后重试。"
+        )
+    if isinstance(exc, sqlite3.Error):
+        return ToolError(
+            f"本地数据库访问失败 ({type(exc).__name__})：{detail}。请检查 `DATA_DIR` 权限与磁盘空间。"
+        )
+    if isinstance(exc, KeyError):
+        return ToolError(
+            f"数据字段缺失 ({type(exc).__name__})：{detail}。请尝试重新同步数据后重试。"
         )
     if isinstance(exc, OSError):
         return ToolError(
-            f"本地文件或存储读写失败：{exc}。请检查路径是否存在以及 `DATA_DIR` 的读写权限。"
+            f"本地文件或存储读写失败：{detail}。请检查路径是否存在以及 `DATA_DIR` 的读写权限。"
         )
-    return ToolError(str(exc))
+    return ToolError(detail)
+
+
+def _handle_tool_error(tool_name: str, exc: Exception) -> ToolError:
+    """Convert any tool exception into a sanitized `ToolError` so root causes are never swallowed."""
+    if isinstance(exc, _DOMAIN_ERRORS):
+        return _to_tool_error(exc)
+    logger.exception("Unhandled error in tool %s", tool_name)
+    detail = _sanitize_error_message(str(exc))
+    return ToolError(f"工具执行失败 ({type(exc).__name__}): {detail}")
 
 
 @dataclass
@@ -305,8 +359,10 @@ def create_server(
                 account=account,
                 render_chart=render_chart,
             )
-        except _DOMAIN_ERRORS as exc:
-            raise _to_tool_error(exc) from exc
+        except (ToolError, MCPError):
+            raise
+        except Exception as exc:
+            raise _handle_tool_error("get_player_talent_tree", exc) from exc
         content: list[mt.TextContent | mt.ImageContent] = [
             mt.TextContent(type="text", text=text),
         ]
@@ -367,8 +423,10 @@ def create_server(
                 top_n=top_n,
                 account=account,
             )
-        except _DOMAIN_ERRORS as exc:
-            raise _to_tool_error(exc) from exc
+        except (ToolError, MCPError):
+            raise
+        except Exception as exc:
+            raise _handle_tool_error("get_peer_b50_reference", exc) from exc
         return text
 
     @server.tool(
@@ -481,8 +539,10 @@ def create_server(
                 exclude_tags=exclude_tags,
                 account=account,
             )
-        except _DOMAIN_ERRORS as exc:
-            raise _to_tool_error(exc) from exc
+        except (ToolError, MCPError):
+            raise
+        except Exception as exc:
+            raise _handle_tool_error("recommend_by_ds_tiers", exc) from exc
         return text
 
     @server.tool(
@@ -525,8 +585,10 @@ def create_server(
                 difficulty=difficulty,
                 account=account,
             )
-        except _DOMAIN_ERRORS as exc:
-            raise _to_tool_error(exc) from exc
+        except (ToolError, MCPError):
+            raise
+        except Exception as exc:
+            raise _handle_tool_error("explain_chart_fit", exc) from exc
         return text
 
     @server.tool(
@@ -579,8 +641,10 @@ def create_server(
                 qr_payload=qr_payload,
                 force_refresh_catalog=force_refresh_catalog,
             )
-        except _DOMAIN_ERRORS as exc:
-            raise _to_tool_error(exc) from exc
+        except (ToolError, MCPError):
+            raise
+        except Exception as exc:
+            raise _handle_tool_error("sync_player_data", exc) from exc
         return text
 
     @server.tool(
@@ -627,8 +691,10 @@ def create_server(
                 note=note,
                 refresh_after_add=refresh_after_add,
             )
-        except _DOMAIN_ERRORS as exc:
-            raise _to_tool_error(exc) from exc
+        except (ToolError, MCPError):
+            raise
+        except Exception as exc:
+            raise _handle_tool_error("manage_peer_group", exc) from exc
         return text
 
     @server.tool(
@@ -691,8 +757,10 @@ def create_server(
                 tags=tags,
                 account=account,
             )
-        except _DOMAIN_ERRORS as exc:
-            raise _to_tool_error(exc) from exc
+        except (ToolError, MCPError):
+            raise
+        except Exception as exc:
+            raise _handle_tool_error("manage_blacklist", exc) from exc
         return text
 
     @server.tool(
@@ -754,8 +822,10 @@ def create_server(
                 statuses=statuses,
                 account=account,
             )
-        except _DOMAIN_ERRORS as exc:
-            raise _to_tool_error(exc) from exc
+        except (ToolError, MCPError):
+            raise
+        except Exception as exc:
+            raise _handle_tool_error("manage_playlists", exc) from exc
         return text
 
     return server

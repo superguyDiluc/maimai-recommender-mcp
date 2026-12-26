@@ -5,6 +5,8 @@ from __future__ import annotations
 import base64
 import json
 import logging
+import sqlite3
+import ssl
 from pathlib import Path
 from typing import Any
 
@@ -12,7 +14,8 @@ import httpx
 import mcp.types as mt
 import pytest
 import respx
-from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.exceptions import ToolError, UnexpectedToolError
+from mcp.shared.exceptions import MCPError
 from starlette.testclient import TestClient
 
 from maimai_recommender_mcp.adapters.arcade_qr import ArcadeDependencyError, ArcadeQrError
@@ -22,6 +25,7 @@ from maimai_recommender_mcp.adapters.lxns import LxnsError
 from maimai_recommender_mcp.config import Settings
 from maimai_recommender_mcp.server import (
     CANONICAL_DXRATING_TAGS,
+    _sanitize_error_message,
     _to_tool_error,
     create_http_app,
     create_server,
@@ -1245,5 +1249,175 @@ async def test_service_http_mode_blocks_qr_local_file_path(
             )
             with pytest.raises(ArcadeQrError, match="disabled"):
                 await service.sync_player_data(provider="arcade_qr", qr_payload="/etc/passwd")
+    finally:
+        await service.aclose()
+
+
+def test_sanitize_error_message_and_extended_domain_errors() -> None:
+    raw = (
+        "proxy=http://alice:s3cr3t@127.0.0.1:7890 "
+        "Authorization: Bearer tok_abc123 "
+        "Import-Token: imp_secret "
+        "X-User-Token=usr_secret "
+        "https://api.example.com/x?token=q_secret&ok=1 "
+        "hash=0123456789abcdef0123456789abcdef "
+        "qr=SGWCMAID2401011234567890ABCDEF"
+    )
+    sanitized = _sanitize_error_message(raw)
+    for leaked in (
+        "s3cr3t",
+        "tok_abc123",
+        "imp_secret",
+        "usr_secret",
+        "q_secret",
+        "0123456789abcdef0123456789abcdef",
+        "2401011234567890ABCDEF",
+    ):
+        assert leaked not in sanitized
+    assert "***@127.0.0.1:7890" in sanitized
+    assert "ok=1" in sanitized
+    assert "SGWCMAID***" in sanitized
+
+    for exc, expected in (
+        (sqlite3.OperationalError("database is locked"), "OperationalError"),
+        (ssl.SSLError("SSL: WRONG_VERSION_NUMBER"), "CUSTOM_CA_BUNDLE"),
+        (KeyError("missing_field"), "missing_field"),
+        (ArcadeQrError("http://u:pw@127.0.0.1:7890 failed"), "ARCADE_PROXY"),
+    ):
+        err = _to_tool_error(exc)
+        assert isinstance(err, ToolError)
+        assert expected in str(err)
+        assert "pw@" not in str(err)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "method_name", "args"),
+    [
+        ("get_player_talent_tree", "get_player_talent_tree_async", {}),
+        ("get_peer_b50_reference", "get_peer_b50_reference", {}),
+        ("recommend_by_ds_tiers", "recommend_by_ds_tiers", {}),
+        ("explain_chart_fit", "explain_chart_fit", {"song_query": "test"}),
+        ("sync_player_data", "sync_player_data", {}),
+        ("manage_peer_group", "manage_peer_group", {"action": "list"}),
+        ("manage_blacklist", "manage_blacklist", {"action": "list"}),
+        ("manage_playlists", "manage_playlists", {"action": "list"}),
+    ],
+)
+async def test_all_tools_surface_sanitized_unexpected_errors(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    tool_name: str,
+    method_name: str,
+    args: dict[str, Any],
+) -> None:
+    settings = Settings(data_dir=tmp_path / f"err_{tool_name}")
+    service = RecommenderService(settings=settings)
+    try:
+        async def _boom_async(*a: Any, **kw: Any) -> Any:
+            raise RuntimeError("boom with http://user:secret@127.0.0.1:7890")
+
+        def _boom_sync(*a: Any, **kw: Any) -> Any:
+            raise RuntimeError("boom with http://user:secret@127.0.0.1:7890")
+
+        is_async = method_name in ("get_player_talent_tree_async", "sync_player_data", "manage_peer_group")
+        monkeypatch.setattr(service, method_name, _boom_async if is_async else _boom_sync)
+
+        server = create_server(service=service)
+        with pytest.raises(ToolError) as exc_info:
+            await server.call_tool(tool_name, args)
+
+        assert not isinstance(exc_info.value, UnexpectedToolError)
+        msg = str(exc_info.value)
+        assert "RuntimeError" in msg
+        assert "boom" in msg
+        assert "secret" not in msg
+        assert "***@127.0.0.1:7890" in msg
+    finally:
+        await service.aclose()
+
+
+def test_streamable_http_unexpected_error_returns_is_error_with_cause(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(
+        data_dir=tmp_path / "http_boom",
+        mcp_transport="streamable-http",
+        mcp_host="127.0.0.1",
+        mcp_port=8765,
+    )
+    service = RecommenderService(settings=settings)
+
+    def _boom(*a: Any, **kw: Any) -> Any:
+        raise RuntimeError("boom with http://user:secret@127.0.0.1:7890")
+
+    monkeypatch.setattr(service, "manage_blacklist", _boom)
+    server = create_server(service=service)
+    app = create_http_app(server, settings=settings)
+
+    headers = {
+        "Accept": "application/json, text/event-stream",
+        "Content-Type": "application/json",
+    }
+    init_payload = {
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": "2025-03-26",
+            "capabilities": {},
+            "clientInfo": {"name": "pytest", "version": "1.0"},
+        },
+    }
+    call_payload = {
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "manage_blacklist", "arguments": {"action": "list"}},
+    }
+    try:
+        with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+            r_init = client.post("/mcp", json=init_payload, headers=headers)
+            assert r_init.status_code == 200
+            session_id = r_init.headers.get("mcp-session-id")
+            call_headers = dict(headers)
+            if session_id:
+                call_headers["mcp-session-id"] = session_id
+
+            r_call = client.post("/mcp", json=call_payload, headers=call_headers)
+            assert r_call.status_code == 200
+            body_text = r_call.text
+            assert '"isError":true' in body_text or '"isError": true' in body_text
+            assert "RuntimeError" in body_text
+            assert "boom" in body_text
+            assert "secret" not in body_text
+            assert "***@127.0.0.1:7890" in body_text
+    finally:
+        service.close()
+
+
+@pytest.mark.asyncio
+async def test_tool_error_and_mcp_error_pass_through_unchanged(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    settings = Settings(data_dir=tmp_path / "passthrough")
+    service = RecommenderService(settings=settings)
+    try:
+        def _raise_tool(*a: Any, **kw: Any) -> Any:
+            raise ToolError("custom explicit tool error")
+
+        def _raise_mcp(*a: Any, **kw: Any) -> Any:
+            raise MCPError(code=-32001, message="explicit mcp error")
+
+        server = create_server(service=service)
+        monkeypatch.setattr(service, "manage_blacklist", _raise_tool)
+        with pytest.raises(ToolError, match="custom explicit tool error"):
+            await server.call_tool("manage_blacklist", {"action": "list"})
+
+        monkeypatch.setattr(service, "manage_blacklist", _raise_mcp)
+        with pytest.raises(MCPError, match="explicit mcp error"):
+            await server.call_tool("manage_blacklist", {"action": "list"})
     finally:
         await service.aclose()

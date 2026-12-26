@@ -283,11 +283,26 @@ class RecommenderService:
             base_url=self.settings.lxns_base_url,
             router=self.router,
         )
+        arcade_primary_proxy = self.settings.arcade_proxy or (
+            self.router.resolved_proxy if self.settings.network_mode == "proxy_all" else None
+        )
+        arcade_fallback_proxy = (
+            self.router.resolved_proxy
+            if (
+                not arcade_primary_proxy
+                and self.settings.network_mode == "auto"
+                and self.router.resolved_proxy is not None
+            )
+            else None
+        )
         self.arcade_qr = arcade_qr or ArcadeQrAdapter(
             store=self.store,
             credentials_path=self.settings.data_dir / "arcade_credentials.json",
             allow_local_file=self.settings.effective_qr_allow_local_file,
             max_image_bytes=self.settings.qr_max_image_bytes,
+            http_proxy=arcade_primary_proxy,
+            fallback_proxy=arcade_fallback_proxy,
+            ssl_context=self.router.ssl_context,
         )
 
         self.registry = AdapterRegistry()

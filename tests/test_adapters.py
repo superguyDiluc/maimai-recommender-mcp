@@ -866,7 +866,7 @@ def test_arcade_qr_base64_missing_decoder(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setattr(importlib, "import_module", fake_import)
     b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
-    with pytest.raises(ArcadeDependencyError, match="pyzbar"):
+    with pytest.raises(ArcadeDependencyError, match="uv sync --extra qr"):
         extract_sgwcmaid_code(f"data:image/png;base64,{b64}")
 
 
@@ -1327,9 +1327,9 @@ async def test_arcade_qr_closes_client_and_clears_expired_credentials(
         adapter = ArcadeQrAdapter(store=store)
         adapter.save_credentials("me", b"old-cred")
 
-        # Network timeout must close client WITHOUT wiping saved credentials
+        # Network timeout must close client, wrap into ArcadeQrError, and NOT wipe saved credentials
         current_exc[0] = httpx.ReadTimeout("temporary timeout")
-        with pytest.raises(httpx.ReadTimeout):
+        with pytest.raises(ArcadeQrError, match="ARCADE_PROXY"):
             await adapter.fetch_player_snapshot(account="me")
         assert events == ["enter", "scores", "exit"]
         assert adapter.load_credentials("me") == b"old-cred"
@@ -1341,3 +1341,185 @@ async def test_arcade_qr_closes_client_and_clears_expired_credentials(
             await adapter.fetch_player_snapshot(account="me")
         assert events == ["enter", "scores", "exit"]
         assert adapter.load_credentials("me") is None
+
+
+async def test_arcade_qr_proxy_forwarding_fallback_and_error_wrapping(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import ssl
+
+    provider_proxies: list[str | None] = []
+    client_httpx_instances: list[httpx.AsyncClient] = []
+    attempts: list[str | None] = []
+
+    class ArcadeError(RuntimeError):
+        pass
+
+    class InvalidPlayerIdentifierError(RuntimeError):
+        pass
+
+    class FakeIdentifier:
+        def __init__(self, credentials: bytes) -> None:
+            self.credentials = credentials
+
+    behavior: list[Exception | None] = [None]
+
+    class SpyArcadeProvider:
+        def __init__(self, http_proxy: str | None = None) -> None:
+            self.http_proxy = http_proxy
+            provider_proxies.append(http_proxy)
+
+    class SpyClient:
+        def __init__(self, httpx_client: httpx.AsyncClient | None = None) -> None:
+            if httpx_client is not None:
+                client_httpx_instances.append(httpx_client)
+
+        async def identifiers(self, code: str, *, provider: SpyArcadeProvider) -> FakeIdentifier:
+            attempts.append(provider.http_proxy)
+            exc = behavior.pop(0) if behavior else None
+            if exc is not None:
+                raise exc
+            return FakeIdentifier(credentials=b"new-cred")
+
+        async def scores(self, identifier: FakeIdentifier, *, provider: SpyArcadeProvider) -> Any:
+            return types.SimpleNamespace(scores=[])
+
+    fake_maimai = types.ModuleType("maimai_py")
+    fake_maimai.MaimaiClient = SpyClient  # type: ignore[attr-defined]
+    fake_maimai.PlayerIdentifier = FakeIdentifier  # type: ignore[attr-defined]
+    fake_providers = types.ModuleType("maimai_py.providers")
+    fake_providers.ArcadeProvider = SpyArcadeProvider  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "maimai_py", fake_maimai)
+    monkeypatch.setitem(sys.modules, "maimai_py.providers", fake_providers)
+
+    ssl_ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+
+    with SQLiteStore(tmp_path / "proxy_qr.db") as store:
+        # 1. Explicit http_proxy forwarded to ArcadeProvider and injected httpx_client closed
+        adapter = ArcadeQrAdapter(
+            store=store,
+            http_proxy="http://user:pw@127.0.0.1:9000",
+            ssl_context=ssl_ctx,
+        )
+        behavior[:] = [None]
+        await adapter.fetch_player_snapshot(account="me", qr_payload="SGWCMAIDPROXY123")
+        assert provider_proxies == ["http://user:pw@127.0.0.1:9000"]
+        assert len(client_httpx_instances) == 1
+        assert client_httpx_instances[0].trust_env is False
+        assert client_httpx_instances[0].is_closed is True
+
+        # 2. Fallback proxy retries once on direct network/empty-body error
+        provider_proxies.clear()
+        attempts.clear()
+        fb_adapter = ArcadeQrAdapter(
+            store=store,
+            http_proxy=None,
+            fallback_proxy="http://fallback-user:fbsecret@127.0.0.1:7890",
+            ssl_context=ssl_ctx,
+        )
+        behavior[:] = [ArcadeError("empty response from title server"), None]
+        await fb_adapter.fetch_player_snapshot(account="me", qr_payload="SGWCMAIDRETRY123")
+        assert attempts == [None, "http://fallback-user:fbsecret@127.0.0.1:7890"]
+
+        # 3. Auth error must NOT retry via fallback_proxy and wraps into ArcadeQrError
+        attempts.clear()
+        behavior[:] = [InvalidPlayerIdentifierError("QR expired")]
+        with pytest.raises(ArcadeQrError, match="InvalidPlayerIdentifierError"):
+            await fb_adapter.fetch_player_snapshot(account="me", qr_payload="SGWCMAIDEXPIRED1")
+        assert attempts == [None]
+
+        # 4. Proxy failure wraps arbitrary exception and redacts proxy password
+        behavior[:] = [RuntimeError("failed via http://user:pw@127.0.0.1:9000")]
+        with pytest.raises(ArcadeQrError) as exc_info:
+            await adapter.fetch_player_snapshot(account="me", qr_payload="SGWCMAIDFAIL1234")
+        err_msg = str(exc_info.value)
+        assert "RuntimeError" in err_msg
+        assert "ARCADE_PROXY" in err_msg
+        assert "pw@" not in err_msg
+        assert "***@127.0.0.1:9000" in err_msg
+
+        # 5. JSONDecodeError (empty body from cloud IP block) wraps into ArcadeQrError mentioning ARCADE_PROXY
+        behavior[:] = [json.JSONDecodeError("Expecting value", "", 0)]
+        with pytest.raises(ArcadeQrError, match="ARCADE_PROXY"):
+            await adapter.fetch_player_snapshot(account="me", qr_payload="SGWCMAIDEMPTY123")
+
+
+def test_service_resolves_arcade_proxy_modes(tmp_path: Path) -> None:
+    from maimai_recommender_mcp.config import Settings
+    from maimai_recommender_mcp.service import RecommenderService
+
+    # Explicit ARCADE_PROXY overrides everything
+    s_explicit = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "s1",
+        network_mode="auto",
+        overseas_proxy="http://127.0.0.1:7890",
+        arcade_proxy="socks5://127.0.0.1:1080",
+    )
+    svc1 = RecommenderService(settings=s_explicit)
+    try:
+        assert svc1.arcade_qr.http_proxy == "socks5://127.0.0.1:1080"
+        assert svc1.arcade_qr.fallback_proxy is None
+        assert svc1.arcade_qr.ssl_context is svc1.router.ssl_context
+    finally:
+        svc1.close()
+
+    # proxy_all forwards resolved_proxy directly
+    s_proxy_all = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "s2",
+        network_mode="proxy_all",
+        overseas_proxy="http://127.0.0.1:7890",
+    )
+    svc2 = RecommenderService(settings=s_proxy_all)
+    try:
+        assert svc2.arcade_qr.http_proxy == "http://127.0.0.1:7890"
+        assert svc2.arcade_qr.fallback_proxy is None
+    finally:
+        svc2.close()
+
+    # auto mode uses resolved_proxy as fallback_proxy
+    s_auto = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "s3",
+        network_mode="auto",
+        overseas_proxy="http://127.0.0.1:7890",
+    )
+    svc3 = RecommenderService(settings=s_auto)
+    try:
+        assert svc3.arcade_qr.http_proxy is None
+        assert svc3.arcade_qr.fallback_proxy == "http://127.0.0.1:7890"
+    finally:
+        svc3.close()
+
+    # direct mode disables both primary and fallback proxies
+    s_direct = Settings(
+        _env_file=None,
+        data_dir=tmp_path / "s4",
+        network_mode="direct",
+        overseas_proxy="http://127.0.0.1:7890",
+    )
+    svc4 = RecommenderService(settings=s_direct)
+    try:
+        assert svc4.arcade_qr.http_proxy is None
+        assert svc4.arcade_qr.fallback_proxy is None
+    finally:
+        svc4.close()
+
+
+def test_pyproject_qr_extra_and_resvg_py_installed() -> None:
+    import tomllib
+
+    pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
+    data = tomllib.loads(pyproject_path.read_text(encoding="utf-8"))
+    deps = data["project"]["dependencies"]
+    qr_extra = data["project"]["optional-dependencies"]["qr"]
+    assert any(d.startswith("resvg-py") for d in deps)
+    assert any(d.startswith("certifi") for d in deps)
+    assert any(d.startswith("maimai-py") for d in qr_extra)
+    assert any(d.startswith("opencv-python-headless") for d in qr_extra)
+
+    resvg_py = importlib.import_module("resvg_py")
+    assert resvg_py is not None

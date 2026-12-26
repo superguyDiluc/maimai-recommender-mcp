@@ -16,14 +16,17 @@ import base64
 import importlib
 import inspect
 import json
+import logging
 import os
 import re
 import sqlite3
+import ssl
 import time
 from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypeVar
+from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
@@ -37,6 +40,8 @@ from maimai_recommender_mcp.schema import (
     PlayerSnapshot,
     make_chart_uid,
 )
+
+logger = logging.getLogger(__name__)
 
 SGWCMAID_RE = re.compile(r"SGWCMAID[A-Za-z0-9]+")
 _DATA_URI_RE = re.compile(r"^data:image/[a-zA-Z0-9.+-]+;base64,(.+)$", re.DOTALL)
@@ -90,6 +95,122 @@ class ArcadeDependencyError(ArcadeQrError):
     """Raised when optional `maimai-py` or QR decoding libraries are unavailable."""
 
 
+_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
+_BLOCK_HINT_KEYWORDS = (
+    "empty",
+    "expecting value",
+    "jsondecode",
+    "wrong_version_number",
+    "ssl",
+    "connection reset",
+    "connection refused",
+    "arcadeerror",
+    "title server",
+    "blocked",
+    "ip",
+    "空响应",
+    "封禁",
+    "拦截",
+)
+
+
+def _redact_proxy_url(proxy_url: str | None) -> str:
+    if not proxy_url:
+        return "<none>"
+    parts = urlsplit(proxy_url)
+    if parts.username is not None or parts.password is not None:
+        host = parts.hostname or ""
+        netloc = f"***@{host}:{parts.port}" if parts.port is not None else f"***@{host}"
+        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    return proxy_url
+
+
+def _redact_credentials_text(text: str) -> str:
+    return _URL_CRED_RE.sub(r"\1***@", text)
+
+
+def _is_network_or_block_error(exc: BaseException) -> bool:
+    if isinstance(
+        exc,
+        (
+            httpx.ConnectError,
+            httpx.TimeoutException,
+            httpx.RemoteProtocolError,
+            httpx.ProxyError,
+            ssl.SSLError,
+            TimeoutError,
+            ConnectionError,
+            OSError,
+            json.JSONDecodeError,
+        ),
+    ):
+        return True
+    if isinstance(exc, httpx.HTTPStatusError):
+        return exc.response.status_code >= 500 or not (exc.response.text or "").strip()
+    if isinstance(exc, httpx.HTTPError):
+        return True
+    combined = f"{type(exc).__name__} {exc}".lower()
+    return any(kw in combined for kw in _BLOCK_HINT_KEYWORDS)
+
+
+def _build_arcade_provider(arcade_provider_cls: Any, proxy: str | None) -> Any:
+    """Instantiate `ArcadeProvider` forwarding `http_proxy` when supported."""
+    if not proxy:
+        return arcade_provider_cls()
+    try:
+        sig = inspect.signature(arcade_provider_cls)
+    except (TypeError, ValueError):
+        try:
+            return arcade_provider_cls(http_proxy=proxy)
+        except TypeError:
+            return arcade_provider_cls()
+    params = sig.parameters
+    has_var_kw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if "http_proxy" in params or has_var_kw:
+        return arcade_provider_cls(http_proxy=proxy)
+    if "proxy" in params:
+        return arcade_provider_cls(proxy=proxy)
+    return arcade_provider_cls()
+
+
+async def _build_maimai_client(
+    maimai_mod: Any,
+    *,
+    proxy: str | None,
+    ssl_context: ssl.SSLContext | None,
+) -> tuple[Any, httpx.AsyncClient | None]:
+    """Instantiate `MaimaiClient`, safely injecting proxy/SSL httpx client if supported."""
+    client_cls = maimai_mod.MaimaiClient
+    try:
+        sig = inspect.signature(client_cls)
+        params = sig.parameters
+    except (TypeError, ValueError):
+        return client_cls(), None
+
+    kwargs: dict[str, Any] = {}
+    injected_http: httpx.AsyncClient | None = None
+    if "httpx_client" in params or "client" in params:
+        key = "httpx_client" if "httpx_client" in params else "client"
+        http_kwargs: dict[str, Any] = {"trust_env": False, "timeout": 30.0}
+        if proxy:
+            http_kwargs["proxy"] = proxy
+        if ssl_context is not None:
+            http_kwargs["verify"] = ssl_context
+        injected_http = httpx.AsyncClient(**http_kwargs)
+        kwargs[key] = injected_http
+    elif proxy:
+        if "proxy" in params:
+            kwargs["proxy"] = proxy
+        elif "http_proxy" in params:
+            kwargs["http_proxy"] = proxy
+    try:
+        return client_cls(**kwargs), injected_http
+    except Exception:
+        if injected_http is not None:
+            await injected_http.aclose()
+        raise
+
+
 def _import_maimai_py() -> tuple[Any, Any]:
     """Dynamically import `maimai_py` and `ArcadeProvider` with actionable error guidance."""
     try:
@@ -100,8 +221,8 @@ def _import_maimai_py() -> tuple[Any, Any]:
     except (ImportError, AttributeError) as exc:
         raise ArcadeDependencyError(
             "Optional dependency 'maimai-py' is not installed or incompatible in this environment. "
-            "Install it in a compatible environment (`httpx>=0.28,<0.29`, e.g. "
-            "`uv pip install \"maimai-py==1.7.0\"`), or use the 'diving_fish' / 'lxns' adapter instead."
+            "Run `uv sync --extra qr` (which installs `maimai-py` and `opencv-python-headless`), "
+            "or use the 'diving_fish' / 'lxns' adapter instead."
         ) from exc
 
 
@@ -133,7 +254,8 @@ def _decode_qr_image_bytes(image_bytes: bytes) -> str:
                 return results[0].data.decode("utf-8", errors="ignore")
     except ImportError as exc:
         raise ArcadeDependencyError(
-            "QR image decoding requires either 'opencv-python-headless' or 'pyzbar' + 'pillow'. "
+            "QR image decoding requires the 'qr' extra (`uv sync --extra qr`, bundling "
+            "`opencv-python-headless` with no system library dependencies). "
             "Alternatively, decode the QR externally and pass the raw 'SGWCMAID...' string directly."
         ) from exc
 
@@ -319,12 +441,22 @@ class ArcadeQrAdapter(ScoreAdapter):
         default_account_key: str = "arcade_qr:default",
         allow_local_file: bool = True,
         max_image_bytes: int = DEFAULT_MAX_QR_IMAGE_BYTES,
+        http_proxy: str | None = None,
+        fallback_proxy: str | None = None,
+        ssl_context: ssl.SSLContext | None = None,
     ) -> None:
         self.store = store
         self.credentials_path = Path(credentials_path) if credentials_path is not None else None
         self.default_account_key = default_account_key
         self.allow_local_file = allow_local_file
         self.max_image_bytes = max_image_bytes
+        self.http_proxy = http_proxy.strip() if isinstance(http_proxy, str) and http_proxy.strip() else None
+        self.fallback_proxy = (
+            fallback_proxy.strip()
+            if isinstance(fallback_proxy, str) and fallback_proxy.strip()
+            else None
+        )
+        self.ssl_context = ssl_context
         if self.store is not None:
             self._ensure_sqlite_table()
 
@@ -449,6 +581,47 @@ class ArcadeQrAdapter(ScoreAdapter):
             "ArcadeQrAdapter only supports authenticated personal score synchronization."
         )
 
+    def _wrap_arcade_error(
+        self,
+        exc: BaseException,
+        *,
+        account_key: str,
+        using_saved_credentials: bool,
+        proxy_used: str | None,
+    ) -> ArcadeQrError:
+        """Convert third-party `maimai-py`/network exceptions into actionable `ArcadeQrError`."""
+        if isinstance(exc, ArcadeQrError):
+            return exc
+        sanitized = _redact_credentials_text(str(exc))
+        if using_saved_credentials and _is_auth_credential_error(exc):
+            self.clear_credentials(account_key)
+            return ArcadeQrError(
+                f"Saved arcade credentials for {account_key!r} appear expired or invalid "
+                f"({type(exc).__name__}). Local credentials were cleared; "
+                "please rescan and pass a fresh 'SGWCMAID...' QR code."
+            )
+        if not using_saved_credentials and _is_auth_credential_error(exc):
+            return ArcadeQrError(
+                f"QR code or arcade identifier rejected ({type(exc).__name__}: {sanitized}). "
+                "The 'SGWCMAID...' code may be expired or invalid; please rescan and retry."
+            )
+        proxy_label = _redact_proxy_url(proxy_used)
+        if _is_network_or_block_error(exc):
+            if proxy_used:
+                return ArcadeQrError(
+                    f"Arcade request via proxy {proxy_label} failed ({type(exc).__name__}: {sanitized}). "
+                    "Verify proxy reachability or update ARCADE_PROXY (residential CN IP recommended if HuaLi blocks cloud IPs)."
+                )
+            return ArcadeQrError(
+                f"Arcade direct request failed ({type(exc).__name__}: {sanitized}). "
+                "HuaLi title servers frequently block cloud provider IPs or return empty responses; "
+                "configure ARCADE_PROXY (e.g. residential HTTP/SOCKS5 proxy) and retry."
+            )
+        return ArcadeQrError(
+            f"Unexpected arcade sync error ({type(exc).__name__}: {sanitized}). "
+            "If running on a cloud server blocked by HuaLi, try setting ARCADE_PROXY."
+        )
+
     async def fetch_player_snapshot(
         self,
         account: str | None = None,
@@ -460,48 +633,81 @@ class ArcadeQrAdapter(ScoreAdapter):
         """Fetch latest CN arcade scores using a `SGWCMAID` QR payload or saved credentials."""
         account_key = self._normalize_account_key(account)
         maimai_mod, arcade_provider_cls = _import_maimai_py()
-
-        client = maimai_mod.MaimaiClient()
-        provider = arcade_provider_cls()
         player_identifier_cls = getattr(maimai_mod, "PlayerIdentifier", None)
         using_saved_credentials = qr_payload is None
 
-        async def _fetch(active_client: Any) -> Any:
-            if not using_saved_credentials:
-                assert qr_payload is not None
-                code = extract_sgwcmaid_code(
-                    qr_payload,
-                    allow_local_file=self.allow_local_file,
-                    max_image_bytes=self.max_image_bytes,
+        code: str | None = None
+        saved_creds: bytes | None = None
+        if not using_saved_credentials:
+            assert qr_payload is not None
+            code = extract_sgwcmaid_code(
+                qr_payload,
+                allow_local_file=self.allow_local_file,
+                max_image_bytes=self.max_image_bytes,
+            )
+        else:
+            saved_creds = self.load_credentials(account_key)
+            if saved_creds is None:
+                raise ArcadeQrError(
+                    f"No saved arcade credentials found for {account_key!r}. "
+                    "Provide a 'SGWCMAID...' QR code string or QR image path to authenticate."
                 )
-                identifier = await active_client.identifiers(code, provider=provider)
-                creds = getattr(identifier, "credentials", None)
-                if creds:
-                    self.save_credentials(account_key, creds)
-            else:
-                saved_creds = self.load_credentials(account_key)
-                if saved_creds is None:
-                    raise ArcadeQrError(
-                        f"No saved arcade credentials found for {account_key!r}. "
-                        "Provide a 'SGWCMAID...' QR code string or QR image path to authenticate."
-                    )
-                if player_identifier_cls is None:
-                    raise ArcadeDependencyError("Installed 'maimai_py' module lacks PlayerIdentifier.")
-                identifier = player_identifier_cls(credentials=saved_creds)
+            if player_identifier_cls is None:
+                raise ArcadeDependencyError("Installed 'maimai_py' module lacks PlayerIdentifier.")
+
+        if self.http_proxy:
+            proxy_attempts: list[str | None] = [self.http_proxy]
+        elif self.fallback_proxy:
+            proxy_attempts = [None, self.fallback_proxy]
+        else:
+            proxy_attempts = [None]
+
+        raw_scores_obj: Any = None
+        for idx, proxy_url in enumerate(proxy_attempts):
+            provider = _build_arcade_provider(arcade_provider_cls, proxy_url)
+            client, injected_http = await _build_maimai_client(
+                maimai_mod,
+                proxy=proxy_url,
+                ssl_context=self.ssl_context,
+            )
+
+            async def _fetch(active_client: Any, _provider: Any = provider) -> Any:
+                if not using_saved_credentials:
+                    assert code is not None
+                    identifier = await active_client.identifiers(code, provider=_provider)
+                    creds = getattr(identifier, "credentials", None)
+                    if creds:
+                        self.save_credentials(account_key, creds)
+                else:
+                    assert saved_creds is not None
+                    identifier = player_identifier_cls(credentials=saved_creds)
+                return await active_client.scores(identifier, provider=_provider)
 
             try:
-                return await active_client.scores(identifier, provider=provider)
-            except Exception as exc:
-                if using_saved_credentials and _is_auth_credential_error(exc):
-                    self.clear_credentials(account_key)
-                    raise ArcadeQrError(
-                        f"Saved arcade credentials for {account_key!r} appear expired or invalid "
-                        f"({type(exc).__name__}). Local credentials were cleared; "
-                        "please rescan and pass a fresh 'SGWCMAID...' QR code."
-                    ) from exc
+                raw_scores_obj = await _run_with_client_cleanup(client, _fetch)
+                break
+            except ArcadeQrError:
                 raise
-
-        raw_scores_obj = await _run_with_client_cleanup(client, _fetch)
+            except Exception as exc:
+                is_auth_err = _is_auth_credential_error(exc)
+                has_fallback = idx + 1 < len(proxy_attempts)
+                if has_fallback and not is_auth_err and _is_network_or_block_error(exc):
+                    next_proxy = proxy_attempts[idx + 1]
+                    logger.warning(
+                        "Arcade direct request failed (%s); retrying once via fallback proxy %s.",
+                        type(exc).__name__,
+                        _redact_proxy_url(next_proxy),
+                    )
+                    continue
+                raise self._wrap_arcade_error(
+                    exc,
+                    account_key=account_key,
+                    using_saved_credentials=using_saved_credentials,
+                    proxy_used=proxy_url,
+                ) from exc
+            finally:
+                if injected_http is not None:
+                    await injected_http.aclose()
         raw_scores = (
             raw_scores_obj.scores
             if hasattr(raw_scores_obj, "scores")
