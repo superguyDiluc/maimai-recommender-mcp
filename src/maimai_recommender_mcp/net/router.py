@@ -5,11 +5,15 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import ssl
+import time
 from collections.abc import Mapping, Sequence
+from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal
 from urllib.parse import urlsplit, urlunsplit
 
+import certifi
 import httpx
 
 if TYPE_CHECKING:
@@ -35,6 +39,78 @@ PROXY_ENV_VARS: tuple[str, ...] = (
 )
 
 RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({429, 502, 503, 504})
+
+FALLBACK_EXCEPTIONS: tuple[type[BaseException], ...] = (
+    httpx.ProxyError,
+    httpx.ConnectError,
+    httpx.TimeoutException,
+    httpx.RemoteProtocolError,
+    ssl.SSLError,
+)
+
+CA_BUNDLE_ENV_VARS: tuple[str, ...] = (
+    "CUSTOM_CA_BUNDLE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+)
+
+
+def build_ssl_context(
+    custom_ca_bundle: str | None = None,
+    *,
+    environ: Mapping[str, str] | None = None,
+) -> ssl.SSLContext:
+    """Build a unified SSLContext combining OS CA store, `certifi`, and custom CA bundles.
+
+    Because `httpx.AsyncClient(trust_env=False)` disables reading `SSL_CERT_FILE` /
+    `SSL_CERT_DIR` automatically, this helper explicitly merges:
+    1. OS default trust store via `ssl.create_default_context(ssl.Purpose.SERVER_AUTH)`
+       (also honors process `SSL_CERT_FILE` / `SSL_CERT_DIR`).
+    2. `certifi.where()` so stripped containers without `/etc/ssl/certs` still verify public CAs.
+    3. Optional `custom_ca_bundle` and env vars `CUSTOM_CA_BUNDLE`, `SSL_CERT_FILE`,
+       `SSL_CERT_DIR`, `REQUESTS_CA_BUNDLE` (file via `cafile=` or directory via `capath=`).
+    """
+    ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+    loaded: set[str] = set()
+
+    def _load_candidate(source_name: str, raw_path: str | None) -> None:
+        if not raw_path or not raw_path.strip():
+            return
+        expanded = os.path.expanduser(raw_path.strip())
+        path = Path(expanded)
+        resolved = str(path.resolve(strict=False))
+        if resolved in loaded:
+            return
+        try:
+            if path.is_file():
+                ctx.load_verify_locations(cafile=str(path))
+                loaded.add(resolved)
+            elif path.is_dir():
+                ctx.load_verify_locations(capath=str(path))
+                loaded.add(resolved)
+            else:
+                logger.warning(
+                    "Ignoring invalid CA bundle path from %s: %s",
+                    source_name,
+                    raw_path.strip(),
+                )
+        except (OSError, ssl.SSLError) as exc:
+            logger.warning(
+                "Failed to load CA bundle from %s (%s): %s",
+                source_name,
+                raw_path.strip(),
+                exc,
+            )
+
+    _load_candidate("certifi", certifi.where())
+    _load_candidate("CUSTOM_CA_BUNDLE", custom_ca_bundle)
+
+    env = os.environ if environ is None else environ
+    for var in CA_BUNDLE_ENV_VARS:
+        _load_candidate(var, env.get(var))
+
+    return ctx
 
 
 def _extract_host(url_or_host: str) -> str | None:
@@ -89,9 +165,12 @@ class SmartHttpRouter:
 
     Routing rules:
     - `auto`:
-      - `route="domestic"` -> `direct_client` (`trust_env=False`, never bypasses via global proxy)
+      - `route="domestic"` -> `direct_client` (`trust_env=False`, never bypasses via global proxy),
+        with symmetric 1x fallback to `overseas_client` (and short per-host TTL memory) when a
+        proxy is available and direct egress fails (e.g. `SSL: WRONG_VERSION_NUMBER`, timeout,
+        connect error, or remote protocol error).
       - `route="overseas"` -> `overseas_client` when a proxy is configured, with automatic
-        1x fallback to `direct_client` if the proxy raises `ProxyError` or `ConnectError`.
+        1x fallback to `direct_client` if the proxy fails.
     - `direct`: always `direct_client`.
     - `proxy_all`: always `overseas_client` when a proxy is configured, else `direct_client`.
     """
@@ -101,6 +180,9 @@ class SmartHttpRouter:
         *,
         network_mode: NetworkMode = "auto",
         overseas_proxy: str | None = None,
+        custom_ca_bundle: str | None = None,
+        ssl_context: ssl.SSLContext | None = None,
+        domestic_fallback_ttl_sec: float = 300.0,
         timeout: float | httpx.Timeout = 30.0,
         domestic_domains: Sequence[str] | None = None,
         default_retries: int = 2,
@@ -114,6 +196,8 @@ class SmartHttpRouter:
         self.timeout = timeout
         self.default_retries = max(0, default_retries)
         self.backoff_base_sec = max(0.0, backoff_base_sec)
+        self.domestic_fallback_ttl_sec = max(0.0, domestic_fallback_ttl_sec)
+        self._domestic_proxy_fallback_until: dict[str, float] = {}
 
         domains: list[str] = list(DEFAULT_DOMESTIC_DOMAINS)
         if domestic_domains:
@@ -127,6 +211,11 @@ class SmartHttpRouter:
             overseas_proxy,
             network_mode=network_mode,
             environ=environ,
+        )
+        self.ssl_context: ssl.SSLContext = (
+            ssl_context
+            if ssl_context is not None
+            else build_ssl_context(custom_ca_bundle, environ=environ)
         )
 
         # Injected clients are caller-owned and never closed by aclose().
@@ -151,6 +240,7 @@ class SmartHttpRouter:
         return cls(
             network_mode=settings.network_mode,
             overseas_proxy=settings.overseas_proxy,
+            custom_ca_bundle=settings.custom_ca_bundle,
             timeout=timeout,
             domestic_domains=(settings.diving_fish_base_url, settings.lxns_base_url),
             default_retries=default_retries,
@@ -163,6 +253,23 @@ class SmartHttpRouter:
         return self.network_mode != "direct" and (
             self.resolved_proxy is not None or self._has_injected_overseas
         )
+
+    def _is_domestic_fallback_cached(self, host: str | None) -> bool:
+        if not host or self.domestic_fallback_ttl_sec <= 0:
+            return False
+        expires_at = self._domestic_proxy_fallback_until.get(host)
+        if expires_at is None:
+            return False
+        if time.monotonic() >= expires_at:
+            self._domestic_proxy_fallback_until.pop(host, None)
+            return False
+        return True
+
+    def _record_domestic_fallback(self, host: str | None) -> None:
+        if host and self.domestic_fallback_ttl_sec > 0:
+            self._domestic_proxy_fallback_until[host] = (
+                time.monotonic() + self.domestic_fallback_ttl_sec
+            )
 
     def classify_url(self, url: str) -> RouteKind:
         """Classify a URL as `domestic` or `overseas` based on configured domain suffixes."""
@@ -177,6 +284,7 @@ class SmartHttpRouter:
     def _get_direct_client(self) -> httpx.AsyncClient:
         if self._direct_client is None:
             self._direct_client = httpx.AsyncClient(
+                verify=self.ssl_context,
                 trust_env=False,
                 timeout=self.timeout,
             )
@@ -190,13 +298,19 @@ class SmartHttpRouter:
             return self._get_direct_client()
         self._overseas_client = httpx.AsyncClient(
             proxy=self.resolved_proxy,
+            verify=self.ssl_context,
             trust_env=False,
             timeout=self.timeout,
         )
         self._owns_overseas = True
         return self._overseas_client
 
-    def _select_client(self, route: RouteKind) -> tuple[httpx.AsyncClient, bool]:
+    def _select_client(
+        self,
+        route: RouteKind,
+        *,
+        host: str | None = None,
+    ) -> tuple[httpx.AsyncClient, bool]:
         """Return `(client, is_overseas_proxy_client)` for the given route and mode."""
         if self.network_mode == "direct":
             return self._get_direct_client(), False
@@ -206,6 +320,12 @@ class SmartHttpRouter:
             return self._get_direct_client(), False
         # network_mode == "auto"
         if route == "overseas" and self.has_overseas_proxy:
+            return self._get_overseas_client(), True
+        if (
+            route == "domestic"
+            and self.has_overseas_proxy
+            and self._is_domestic_fallback_cached(host)
+        ):
             return self._get_overseas_client(), True
         return self._get_direct_client(), False
 
@@ -231,7 +351,9 @@ class SmartHttpRouter:
                     json=json_body,
                     params=params,
                 )
-            except (httpx.ProxyError, httpx.ConnectError):
+            except ssl.SSLError:
+                raise
+            except (httpx.ProxyError, httpx.ConnectError, httpx.RemoteProtocolError):
                 if fail_fast_on_proxy_error or attempt >= retries:
                     raise
                 delay = self.backoff_base_sec * (2**attempt)
@@ -240,7 +362,7 @@ class SmartHttpRouter:
                     await asyncio.sleep(delay)
                 continue
             except httpx.TimeoutException:
-                if attempt >= retries:
+                if fail_fast_on_proxy_error or attempt >= retries:
                     raise
                 delay = self.backoff_base_sec * (2**attempt)
                 attempt += 1
@@ -271,8 +393,21 @@ class SmartHttpRouter:
     ) -> httpx.Response:
         """Send an HTTP request using the configured routing mode, retry policy, and fallback."""
         effective_retries = self.default_retries if retries is None else max(0, retries)
-        client, using_proxy = self._select_client(route)
-        allow_direct_fallback = self.network_mode == "auto" and route == "overseas" and using_proxy
+        host = _extract_host(url)
+        client, using_proxy = self._select_client(route, host=host)
+        used_cached_domestic_proxy = (
+            self.network_mode == "auto" and route == "domestic" and using_proxy
+        )
+        allow_direct_fallback = (
+            self.network_mode == "auto" and route == "overseas" and using_proxy
+        )
+        allow_proxy_fallback = (
+            self.network_mode == "auto"
+            and route == "domestic"
+            and not using_proxy
+            and self.has_overseas_proxy
+        )
+        fail_fast = allow_direct_fallback or allow_proxy_fallback
 
         try:
             return await self._send_with_retries(
@@ -283,25 +418,45 @@ class SmartHttpRouter:
                 json_body=json,
                 params=params,
                 retries=effective_retries,
-                fail_fast_on_proxy_error=allow_direct_fallback,
+                fail_fast_on_proxy_error=fail_fast,
             )
-        except (httpx.ProxyError, httpx.ConnectError) as exc:
-            if not allow_direct_fallback:
-                raise
-            logger.warning(
-                "Overseas proxy %s failed for %s (%s); falling back to direct connection once.",
-                _redact_proxy_url(self.resolved_proxy),
-                url,
-                type(exc).__name__,
-            )
-            direct_client = self._get_direct_client()
-            return await direct_client.request(
-                method,
-                url,
-                headers=headers,
-                json=json,
-                params=params,
-            )
+        except FALLBACK_EXCEPTIONS as exc:
+            if allow_proxy_fallback:
+                self._record_domestic_fallback(host)
+                logger.warning(
+                    "Domestic direct request failed for %s (%s); falling back to proxy %s once "
+                    "(cached for %.0fs).",
+                    url,
+                    type(exc).__name__,
+                    _redact_proxy_url(self.resolved_proxy),
+                    self.domestic_fallback_ttl_sec,
+                )
+                overseas_client = self._get_overseas_client()
+                return await overseas_client.request(
+                    method,
+                    url,
+                    headers=headers,
+                    json=json,
+                    params=params,
+                )
+            if allow_direct_fallback:
+                logger.warning(
+                    "Overseas proxy %s failed for %s (%s); falling back to direct connection once.",
+                    _redact_proxy_url(self.resolved_proxy),
+                    url,
+                    type(exc).__name__,
+                )
+                direct_client = self._get_direct_client()
+                return await direct_client.request(
+                    method,
+                    url,
+                    headers=headers,
+                    json=json,
+                    params=params,
+                )
+            if used_cached_domestic_proxy and host:
+                self._domestic_proxy_fallback_until.pop(host, None)
+            raise
 
     async def aclose(self) -> None:
         """Close any `httpx.AsyncClient` instances owned by this router."""
@@ -327,11 +482,14 @@ class SmartHttpRouter:
 
 
 __all__ = [
+    "CA_BUNDLE_ENV_VARS",
     "DEFAULT_DOMESTIC_DOMAINS",
+    "FALLBACK_EXCEPTIONS",
     "PROXY_ENV_VARS",
     "RETRYABLE_STATUS_CODES",
     "NetworkMode",
     "RouteKind",
     "SmartHttpRouter",
+    "build_ssl_context",
     "resolve_overseas_proxy",
 ]

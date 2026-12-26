@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import logging
+import ssl
+from pathlib import Path
 from typing import Any
 
+import certifi
 import httpx
 import pytest
 import respx
@@ -29,6 +32,7 @@ from maimai_recommender_mcp.config import (
 )
 from maimai_recommender_mcp.net.router import (
     SmartHttpRouter,
+    build_ssl_context,
     resolve_overseas_proxy,
 )
 
@@ -534,3 +538,354 @@ async def test_router_works_with_respx_mock() -> None:
 
     assert cat_res == ([], None)
     assert tag_res == ([], None)
+
+
+# ---------------------------------------------------------------------------
+# Batch A: Settings visual/proxy fields, F-04 SSL context, F-03 symmetric fallback
+# ---------------------------------------------------------------------------
+
+
+def test_settings_batch_a_new_fields(monkeypatch: pytest.MonkeyPatch) -> None:
+    for var in (
+        "ARCADE_PROXY",
+        "CUSTOM_CA_BUNDLE",
+        "DEFAULT_OUTPUT_FORMAT",
+        "OUTPUT_DIR",
+        "IMAGE_FORMAT",
+        "COVER_BASE_URLS",
+        "CARD_FONT_DIR",
+        "AUTO_DOWNLOAD_FONTS",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+    s = Settings(_env_file=None)
+    assert s.arcade_proxy is None
+    assert s.custom_ca_bundle is None
+    assert s.default_output_format == "both"
+    assert s.output_dir is None
+    assert s.image_format == "auto"
+    assert s.cover_base_urls is None
+    assert s.card_font_dir is None
+    assert s.auto_download_fonts is True
+
+    monkeypatch.setenv("COVER_BASE_URLS", " https://a.example/covers/ , https://b.example/jackets , ")
+    monkeypatch.setenv("DEFAULT_OUTPUT_FORMAT", "IMAGE")
+    monkeypatch.setenv("IMAGE_FORMAT", "WEBP")
+    monkeypatch.setenv("ARCADE_PROXY", " http://127.0.0.1:8888 ")
+    monkeypatch.setenv("CUSTOM_CA_BUNDLE", " /tmp/corp-ca.pem ")
+    monkeypatch.setenv("OUTPUT_DIR", " ~/maimai-cards ")
+    monkeypatch.setenv("CARD_FONT_DIR", " ~/fonts ")
+    monkeypatch.setenv("AUTO_DOWNLOAD_FONTS", "false")
+    s_env = Settings(_env_file=None)
+    assert s_env.cover_base_urls == ["https://a.example/covers", "https://b.example/jackets"]
+    assert s_env.default_output_format == "image"
+    assert s_env.image_format == "webp"
+    assert s_env.arcade_proxy == "http://127.0.0.1:8888"
+    assert s_env.custom_ca_bundle == "/tmp/corp-ca.pem"
+    assert s_env.output_dir == Path("~/maimai-cards").expanduser()
+    assert s_env.card_font_dir == Path("~/fonts").expanduser()
+    assert s_env.auto_download_fonts is False
+
+    # Blank values fall back cleanly without crashing
+    s_blank = Settings(
+        _env_file=None,
+        arcade_proxy=" ",
+        custom_ca_bundle="",
+        default_output_format="",  # type: ignore[arg-type]
+        output_dir="",  # type: ignore[arg-type]
+        image_format="  ",  # type: ignore[arg-type]
+        cover_base_urls=" , ",  # type: ignore[arg-type]
+        card_font_dir=" ",  # type: ignore[arg-type]
+        auto_download_fonts="",  # type: ignore[arg-type]
+    )
+    assert s_blank.arcade_proxy is None
+    assert s_blank.custom_ca_bundle is None
+    assert s_blank.default_output_format == "both"
+    assert s_blank.output_dir is None
+    assert s_blank.image_format == "auto"
+    assert s_blank.cover_base_urls is None
+    assert s_blank.card_font_dir is None
+    assert s_blank.auto_download_fonts is True
+
+
+def test_build_ssl_context_loads_certifi_and_custom_ca_bundles(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ca_file_env = tmp_path / "env_ca.pem"
+    ca_file_custom = tmp_path / "custom_ca.pem"
+    ca_dir = tmp_path / "ca_dir"
+    ca_file_env.write_text("dummy-env-ca", encoding="utf-8")
+    ca_file_custom.write_text("dummy-custom-ca", encoding="utf-8")
+    ca_dir.mkdir()
+
+    loaded_calls: list[tuple[str | None, str | None]] = []
+
+    class FakeSSLContext:
+        def load_verify_locations(
+            self,
+            cafile: str | None = None,
+            capath: str | None = None,
+            cadata: Any = None,
+        ) -> None:
+            loaded_calls.append((cafile, capath))
+
+    fake_ctx = FakeSSLContext()
+    monkeypatch.setattr(ssl, "create_default_context", lambda purpose=None: fake_ctx)
+
+    with caplog.at_level(logging.WARNING, logger="maimai_recommender_mcp.net.router"):
+        ctx = build_ssl_context(
+            str(ca_file_custom),
+            environ={
+                "SSL_CERT_FILE": str(ca_file_env),
+                "SSL_CERT_DIR": str(ca_dir),
+                "REQUESTS_CA_BUNDLE": str(tmp_path / "missing-ca.pem"),
+            },
+        )
+
+    assert ctx is fake_ctx
+    assert (certifi.where(), None) in loaded_calls
+    assert (str(ca_file_custom), None) in loaded_calls
+    assert (str(ca_file_env), None) in loaded_calls
+    assert (None, str(ca_dir)) in loaded_calls
+    assert any("missing-ca.pem" in rec.message for rec in caplog.records)
+
+    # Also verify a real SSLContext loads certifi cleanly without errors.
+    monkeypatch.undo()
+    real_ctx = build_ssl_context(environ={"SSL_CERT_FILE": certifi.where()})
+    assert isinstance(real_ctx, ssl.SSLContext)
+    assert real_ctx.cert_store_stats()["x509_ca"] > 0
+
+
+async def test_lazy_clients_receive_unified_ssl_context(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    seen_verify: list[Any] = []
+    real_async_client = httpx.AsyncClient
+
+    def spy_client(*args: Any, **kwargs: Any) -> httpx.AsyncClient:
+        seen_verify.append((kwargs.get("proxy"), kwargs.get("verify"), kwargs.get("trust_env")))
+        return real_async_client(*args, **kwargs)
+
+    monkeypatch.setattr("maimai_recommender_mcp.net.router.httpx.AsyncClient", spy_client)
+
+    custom_ctx = ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+    async with SmartHttpRouter(
+        network_mode="auto",
+        overseas_proxy="http://127.0.0.1:7890",
+        ssl_context=custom_ctx,
+    ) as router:
+        router._get_direct_client()
+        router._get_overseas_client()
+
+    assert seen_verify == [
+        (None, custom_ctx, False),
+        ("http://127.0.0.1:7890", custom_ctx, False),
+    ]
+
+
+async def test_auto_mode_domestic_ssl_wrong_version_falls_back_and_caches_host(
+    caplog: pytest.LogCaptureFixture,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = [1000.0]
+    monkeypatch.setattr("maimai_recommender_mcp.net.router.time.monotonic", lambda: now[0])
+
+    direct_calls = 0
+    proxy_calls = 0
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal direct_calls
+        direct_calls += 1
+        err = ssl.SSLError("[SSL: WRONG_VERSION_NUMBER] wrong version number (_ssl.c:1007)")
+        conn_err = httpx.ConnectError(str(err), request=request)
+        conn_err.__cause__ = err
+        raise conn_err
+
+    def proxy_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal proxy_calls
+        proxy_calls += 1
+        return httpx.Response(200, json={"via": "proxy", "call": proxy_calls})
+
+    with caplog.at_level(logging.WARNING, logger="maimai_recommender_mcp.net.router"):
+        async with _mock_client(direct_handler) as d_client, _mock_client(proxy_handler) as p_client:
+            router = SmartHttpRouter(
+                network_mode="auto",
+                overseas_proxy="http://bob:topsecret@127.0.0.1:7890",
+                direct_client=d_client,
+                overseas_client=p_client,
+                domestic_fallback_ttl_sec=300.0,
+                backoff_base_sec=0.0,
+            )
+            r1 = await router.request("GET", f"{DF_BASE_URL}/music_data", route="domestic", retries=2)
+            # Subsequent request to the same blocked host skips direct entirely.
+            r2 = await router.request("GET", f"{DF_BASE_URL}/chart_stats", route="domestic", retries=2)
+            # After TTL expires, direct is tried again (and falls back once more).
+            now[0] += 301.0
+            r3 = await router.request("GET", f"{DF_BASE_URL}/music_data", route="domestic", retries=2)
+
+    assert r1.json() == {"via": "proxy", "call": 1}
+    assert r2.json() == {"via": "proxy", "call": 2}
+    assert r3.json() == {"via": "proxy", "call": 3}
+    assert direct_calls == 2  # initial failure + post-TTL probe (fail-fast, no retry loop)
+    assert proxy_calls == 3
+    assert "topsecret" not in caplog.text
+    assert "***@127.0.0.1:7890" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda req: httpx.ConnectTimeout("connect timeout", request=req),
+        lambda req: httpx.RemoteProtocolError("server disconnected", request=req),
+        lambda req: httpx.ProxyError("proxy intercept", request=req),
+        lambda req: ssl.SSLError("raw ssl error"),
+    ],
+)
+async def test_auto_mode_domestic_other_errors_fall_back_to_proxy(
+    exc_factory: Any,
+) -> None:
+    direct_calls = 0
+    proxy_calls = 0
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal direct_calls
+        direct_calls += 1
+        raise exc_factory(request)
+
+    def proxy_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal proxy_calls
+        proxy_calls += 1
+        return httpx.Response(200, json={"recovered": True})
+
+    async with _mock_client(direct_handler) as d_client, _mock_client(proxy_handler) as p_client:
+        router = SmartHttpRouter(
+            network_mode="auto",
+            overseas_proxy="http://127.0.0.1:7890",
+            direct_client=d_client,
+            overseas_client=p_client,
+            backoff_base_sec=0.0,
+        )
+        resp = await router.request("GET", f"{DF_BASE_URL}/music_data", route="domestic", retries=2)
+
+    assert resp.json() == {"recovered": True}
+    assert direct_calls == 1
+    assert proxy_calls == 1
+
+
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda req: ssl.SSLError("proxy ssl mismatch"),
+        lambda req: httpx.ReadTimeout("proxy timed out", request=req),
+    ],
+)
+async def test_auto_mode_overseas_ssl_and_timeout_fall_back_to_direct(
+    exc_factory: Any,
+) -> None:
+    proxy_calls = 0
+    direct_calls = 0
+
+    def proxy_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal proxy_calls
+        proxy_calls += 1
+        raise exc_factory(request)
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal direct_calls
+        direct_calls += 1
+        return httpx.Response(200, json={"direct_fallback": True})
+
+    async with _mock_client(direct_handler) as d_client, _mock_client(proxy_handler) as p_client:
+        router = SmartHttpRouter(
+            network_mode="auto",
+            overseas_proxy="http://127.0.0.1:7890",
+            direct_client=d_client,
+            overseas_client=p_client,
+            backoff_base_sec=0.0,
+        )
+        resp = await router.request("GET", DEFAULT_DXDATA_URL, route="overseas", retries=2)
+
+    assert resp.json() == {"direct_fallback": True}
+    assert proxy_calls == 1
+    assert direct_calls == 1
+
+
+async def test_direct_and_proxy_all_never_cross_fallback_on_ssl_or_connect() -> None:
+    direct_calls = 0
+    proxy_calls = 0
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal direct_calls
+        direct_calls += 1
+        raise ssl.SSLError("direct ssl failed")
+
+    def proxy_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal proxy_calls
+        proxy_calls += 1
+        raise httpx.ReadTimeout("proxy timed out", request=request)
+
+    async with _mock_client(direct_handler) as d_client, _mock_client(proxy_handler) as p_client:
+        direct_router = SmartHttpRouter(
+            network_mode="direct",
+            overseas_proxy="http://127.0.0.1:7890",
+            direct_client=d_client,
+            overseas_client=p_client,
+            backoff_base_sec=0.0,
+        )
+        with pytest.raises(ssl.SSLError):
+            await direct_router.request("GET", f"{DF_BASE_URL}/music_data", route="domestic", retries=2)
+        assert direct_calls == 1
+        assert proxy_calls == 0
+
+        proxy_router = SmartHttpRouter(
+            network_mode="proxy_all",
+            overseas_proxy="http://127.0.0.1:7890",
+            direct_client=d_client,
+            overseas_client=p_client,
+            backoff_base_sec=0.0,
+        )
+        direct_calls = 0
+        with pytest.raises(httpx.ReadTimeout):
+            await proxy_router.request("GET", DEFAULT_DXDATA_URL, route="overseas", retries=0)
+        assert proxy_calls == 1
+        assert direct_calls == 0
+
+
+async def test_cached_domestic_fallback_clears_entry_when_proxy_fails() -> None:
+    direct_calls = 0
+    proxy_calls = 0
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal direct_calls
+        direct_calls += 1
+        if direct_calls == 1:
+            raise httpx.ConnectError("direct blocked", request=request)
+        return httpx.Response(200, json={"via": "direct_recovered"})
+
+    def proxy_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal proxy_calls
+        proxy_calls += 1
+        if proxy_calls == 1:
+            return httpx.Response(200, json={"via": "proxy_ok"})
+        raise httpx.ProxyError("proxy died", request=request)
+
+    async with _mock_client(direct_handler) as d_client, _mock_client(proxy_handler) as p_client:
+        router = SmartHttpRouter(
+            network_mode="auto",
+            overseas_proxy="http://127.0.0.1:7890",
+            direct_client=d_client,
+            overseas_client=p_client,
+            domestic_fallback_ttl_sec=300.0,
+            backoff_base_sec=0.0,
+        )
+        r1 = await router.request("GET", f"{DF_BASE_URL}/music_data", route="domestic", retries=0)
+        assert r1.json() == {"via": "proxy_ok"}
+        with pytest.raises(httpx.ProxyError):
+            await router.request("GET", f"{DF_BASE_URL}/chart_stats", route="domestic", retries=0)
+        # Cache entry cleared after proxy failure, so next request tries direct again.
+        r3 = await router.request("GET", f"{DF_BASE_URL}/music_data", route="domestic", retries=0)
+        assert r3.json() == {"via": "direct_recovered"}
+        assert direct_calls == 2
+        assert proxy_calls == 2
