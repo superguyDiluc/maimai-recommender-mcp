@@ -151,6 +151,7 @@ def build_talent_card_svg(
     is_full_records: bool = False,
     representative_charts: Sequence[Any] = (),
     covers: Mapping[str, str] | None = None,
+    display_name: str | None = None,
     font_family: str | None = None,
     theme: CardTheme = CIRCLE_THEME,
 ) -> tuple[str, int, int]:
@@ -195,7 +196,7 @@ def build_talent_card_svg(
             32.0,
             24.0,
             w - 64.0,
-            account_key=report.account_key or "Player",
+            account_key=(display_name or report.account_key or "Player"),
             total_rating=report.total_rating,
             b35_rating=report.b35_rating,
             b35_floor=report.b35_floor,

@@ -502,13 +502,13 @@ def render_radar_svg_fragment(
     if is_circle:
         tick_angle = -math.pi / 2.0 + math.radians(18.0)
         for level in RING_LEVELS:
-            r = radius * (level / 100.0)
-            tx, ty = _polar(cx, cy, r, tick_angle)
+            r_inside = max(10.0, radius * (level / 100.0) - 9.5)
+            tx, ty = _polar(cx, cy, r_inside, tick_angle)
             parts.append(
                 f'<text x="{tx:.1f}" y="{ty + 3.2:.1f}" text-anchor="middle" '
                 f'fill="{text_muted}" font-size="9.5" font-weight="600" opacity="0.82">{level}</text>'
             )
-        t50_x, t50_y = _polar(cx, cy, r50, -math.pi / 2.0 - math.radians(18.0))
+        t50_x, t50_y = _polar(cx, cy, max(10.0, r50 - 9.5), -math.pi / 2.0 - math.radians(18.0))
         parts.append(
             f'<text x="{t50_x:.1f}" y="{t50_y + 3.2:.1f}" text-anchor="middle" '
             f'fill="{baseline_color}" font-size="9.5" font-weight="700" opacity="0.92">50</text>'

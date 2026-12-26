@@ -490,3 +490,42 @@ def test_radar_fragment_circle_and_helpers() -> None:
     lines = wrap_visual_lines("这是一段很长的推荐结论用于测试自动换行截断行为不会溢出卡片边界", 10.0, max_lines=2)
     assert len(lines) == 2
     assert lines[1].endswith("…")
+
+
+def test_chart_fit_verdict_tone_matches_engine_thresholds() -> None:
+    # -0.20 dividend is "略微偏难" (amber badge), NOT "谨慎避坑" (rose),
+    # and bottom banner uses blue tone matching "中性可选" verdict.
+    neutral_report = _sample_chart_fit_report(
+        personal_dividend=-0.20,
+        personal_diff=14.3,
+        dimension_impacts={
+            "tap": 0.05,
+            "slide": -0.06,
+            "hold_touch": 0.04,
+            "break": -0.08,
+            "notes": -0.05,
+            "bpm_fast": 0.07,
+            "bpm_slow_mid": -0.04,
+        },
+        tag_impacts={"星星谱": 0.06, "体力谱": -0.09, "高物量": -0.05},
+        verdict="中性可选：难度与官方定数接近，按手感正常推进即可",
+    )
+    svg, w, h = build_chart_fit_card_svg(neutral_report)
+    _parse_svg(svg, w, h)
+    assert "略微偏难 -0.20" in svg
+    assert "谨慎避坑" not in svg
+    assert "逆风避坑" not in svg
+    assert 'fill="#f0f9ff" stroke="#7dd3fc"' in svg
+    _rasterize_png(svg)
+
+    # <= -0.25 aligns with "谨慎避坑" in rose.
+    avoid_report = _sample_chart_fit_report(
+        personal_dividend=-0.30,
+        personal_diff=14.4,
+        verdict="谨慎避坑：综合体感高于官方定数，建议先练相关基础再冲",
+    )
+    svg_avoid, _, _ = build_chart_fit_card_svg(avoid_report)
+    _parse_svg(svg_avoid, w, h)
+    assert "谨慎避坑 -0.30" in svg_avoid
+    assert 'fill="#fff1f2" stroke="#fda4af"' in svg_avoid
+    _rasterize_png(svg_avoid)

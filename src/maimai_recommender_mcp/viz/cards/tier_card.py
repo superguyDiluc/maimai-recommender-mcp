@@ -280,6 +280,7 @@ def build_tier_card_svg(
     *,
     covers: Mapping[str, str] | None = None,
     max_tiers: int = 5,
+    display_name: str | None = None,
     font_family: str | None = None,
     theme: CardTheme = CIRCLE_THEME,
 ) -> tuple[str, int, int]:
@@ -295,7 +296,7 @@ def build_tier_card_svg(
         notice_parts.append(report.slot_fill_notice)
     if not notice_parts and report.notes:
         notice_parts.append(report.notes[0])
-    notice_text = "  |  ".join(notice_parts)
+    notice_text = "  |  ".join(notice_parts).replace("`", "")
     has_notice = bool(notice_text)
 
     # Pre-compute dynamic canvas height cleanly.
@@ -347,6 +348,7 @@ def build_tier_card_svg(
             subtitle,
             len(shown_tiers),
             theme,
+            display_name_override=display_name,
         ),
     ]
 
@@ -493,6 +495,8 @@ def _render_tier_banner(
     subtitle: str,
     shown_tier_count: int,
     theme: CardTheme,
+    *,
+    display_name_override: str | None = None,
 ) -> str:
     """Render banner with accurate B35/B15 floor & count (without fabricating pool totals)."""
     h = 104.0
@@ -578,7 +582,10 @@ def _render_tier_banner(
         f'<text x="{text_x:.1f}" y="{y + 28:.1f}" fill="{theme.brand_primary}" '
         'font-size="11" font-weight="800" letter-spacing="0.7">maimai DX · 0.1 定数分档推歌海报</text>'
     )
-    display_name = truncate_visual(report.account_key or "Player", (max_text_w - 140.0) / 24.0)
+    display_name = truncate_visual(
+        display_name_override or report.account_key or "Player",
+        (max_text_w - 140.0) / 24.0,
+    )
     parts.append(
         f'<text x="{text_x:.1f}" y="{y + 62:.1f}" fill="{theme.text_primary}" '
         f'font-size="25" font-weight="800">{esc(display_name)}</text>'

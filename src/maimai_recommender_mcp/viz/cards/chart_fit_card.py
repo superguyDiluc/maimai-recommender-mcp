@@ -166,6 +166,22 @@ def _render_three_point_scale(
     return "\n".join(parts)
 
 
+def _verdict_tone(verdict: str, fallback: str) -> str:
+    """Derive bottom verdict banner tone from ``ChartFitReport.verdict`` text."""
+    text = verdict.strip()
+    if "强力推荐" in text or "推荐上分" in text:
+        return "green"
+    if "谨慎避坑" in text:
+        return "rose"
+    if "已达成" in text:
+        return "violet"
+    if "暂无净涨分" in text:
+        return "amber"
+    if "中性可选" in text:
+        return "blue"
+    return fallback
+
+
 def build_chart_fit_card_svg(
     report: ChartFitReport,
     *,
@@ -184,14 +200,15 @@ def build_chart_fit_card_svg(
     fit_v = safe_finite(report.fit_diff)
     pers_v = safe_finite(report.personal_diff) or report.ds
 
-    if div >= 0.15:
+    # Align top-right badge thresholds with TalentTreeEngine.explain_chart_fit().
+    if div >= 0.35:
         badge_txt, badge_tone = f"强烈吃分 {div:+.2f}", "green"
-    elif div >= 0.05:
-        badge_txt, badge_tone = f"略微吃分 {div:+.2f}", "green"
-    elif div <= -0.15:
-        badge_txt, badge_tone = f"逆风避坑 {div:+.2f}", "rose"
+    elif div >= 0.15:
+        badge_txt, badge_tone = f"推荐吃分 {div:+.2f}", "green"
+    elif div <= -0.25:
+        badge_txt, badge_tone = f"谨慎避坑 {div:+.2f}", "rose"
     elif div <= -0.05:
-        badge_txt, badge_tone = f"略微偏难 {div:+.2f}", "rose"
+        badge_txt, badge_tone = f"略微偏难 {div:+.2f}", "amber"
     else:
         badge_txt, badge_tone = f"标准拟合 {div:+.2f}", "blue"
 
@@ -320,13 +337,13 @@ def build_chart_fit_card_svg(
         f'font-size="12.0" font-weight="600">{esc(truncate_visual(sub_str, rw / 11.8))}</text>'
     )
 
-    # 3-point difficulty scale.
+    # 3-point difficulty scale (slightly tighter top to preserve breathing room below 2-row pills).
     parts.append(
         _render_three_point_scale(
             rx,
-            108.0,
+            106.0,
             rw,
-            88.0,
+            86.0,
             ds=report.ds,
             fit_diff=fit_v,
             personal_diff=pers_v,
@@ -338,11 +355,11 @@ def build_chart_fit_card_svg(
 
     # 7-axis dimension & DXRating tag impact pills (positive = easier/green, negative = harder/rose).
     parts.append(
-        f'<text x="{rx:.1f}" y="{217.0:.1f}" fill="{theme.text_secondary}" '
+        f'<text x="{rx:.1f}" y="{210.0:.1f}" fill="{theme.text_secondary}" '
         'font-size="11.5" font-weight="800">维度与社区 Tag 个人影响</text>'
     )
     parts.append(
-        f'<text x="{rx + rw:.1f}" y="{217.0:.1f}" text-anchor="end" fill="{theme.text_faint}" '
+        f'<text x="{rx + rw:.1f}" y="{210.0:.1f}" text-anchor="end" fill="{theme.text_faint}" '
         'font-size="10.0" font-weight="600">正值绿 = 吃分优势 · 负值红 = 短板逆风</text>'
     )
     impact_pills: list[PillItem] = []
@@ -366,22 +383,22 @@ def build_chart_fit_card_svg(
 
     if impact_pills:
         ip_svg, _ = render_pill_wrap(
-            rx, 226.0, rw, impact_pills[:10], height=23.0, font_size=10.6, gap_x=6.0, gap_y=6.0, max_rows=2
+            rx, 218.0, rw, impact_pills[:10], height=22.0, font_size=10.5, gap_x=6.0, gap_y=5.0, max_rows=2
         )
         parts.append(ip_svg)
     else:
         parts.append(
-            f'<text x="{rx:.1f}" y="{244.0:.1f}" fill="{theme.text_muted}" '
+            f'<text x="{rx:.1f}" y="{236.0:.1f}" fill="{theme.text_muted}" '
             'font-size="11.2" font-weight="600">与个人能力模型基本中性贴合（无显著偏向维度）</text>'
         )
 
-    # Official rating gain cards.
+    # Official rating gain cards (baseline y=293 gives generous gap under 2-row pills ending at y=267).
     parts.append(
-        f'<text x="{rx:.1f}" y="{291.0:.1f}" fill="{theme.text_secondary}" '
+        f'<text x="{rx:.1f}" y="{293.0:.1f}" fill="{theme.text_secondary}" '
         'font-size="11.5" font-weight="800">官方 DS 净涨分测算</text>'
     )
     gains = list(report.target_gains)[:5]
-    gy, gh = 300.0, 58.0
+    gy, gh = 302.0, 56.0
     if gains:
         ggap = 10.0
         gw = (rw - ggap * (len(gains) - 1)) / len(gains)
@@ -419,10 +436,10 @@ def build_chart_fit_card_svg(
             ]
         )
 
-    # Verdict banner at bottom of right panel.
+    # Verdict banner at bottom of right panel (tone follows report.verdict, not badge threshold).
     vy, vh = 370.0, 48.0
-    vts = tone_style(badge_tone, theme)
     verdict_raw = report.verdict.strip() or ("；".join(report.reasons[:2]) if report.reasons else "建议结合当前手感与分段目标安排推歌。")
+    vts = tone_style(_verdict_tone(verdict_raw, badge_tone), theme)
     vlines = wrap_visual_lines(verdict_raw, (rw - 86.0) / 11.4, max_lines=2)
     parts.extend(
         [

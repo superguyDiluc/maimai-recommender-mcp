@@ -527,7 +527,7 @@ def _fc_match_font(pattern: str) -> str | None:
     if path.is_file() and path.suffix.lower() in SUPPORTED_FONT_EXTENSIONS:
         # Guard against fc-match falling back to a Latin-only font like DejaVuSans.
         lower_name = path.name.lower()
-        cjk_markers = ("cjk", "noto", "han", "wqy", "zenhei", "microhei", "droid", "pingfang", "msyh", "hiragino", "heiti", "song", "kaiti", "wenkai", "uming", "ukai", "sarasa", "harmony", "mi", "oppo")
+        cjk_markers = ("cjk", "noto", "han", "wqy", "zenhei", "microhei", "droid", "pingfang", "msyh", "hiragino", "heiti", "song", "kaiti", "wenkai", "uming", "ukai", "sarasa", "harmony", "misans", "oppo")
         if any(marker in lower_name for marker in cjk_markers):
             return str(path.resolve())
     return None
