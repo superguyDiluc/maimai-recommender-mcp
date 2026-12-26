@@ -327,6 +327,299 @@ def _label_geometry(
     return lx, mid_y - 4.0, mid_y + (line_gap - 4.0), anchor
 
 
+def _format_diff_offset_for_palette(
+    bias: float,
+    *,
+    strength_color: str,
+    weakness_color: str,
+    neutral_color: str,
+) -> tuple[str, str, str]:
+    safe_bias = _clamp_finite(bias, -0.8, 0.8, default=0.0)
+    diff_offset = -safe_bias
+    if abs(diff_offset) < STRENGTH_BIAS_EPS:
+        return "0.00", neutral_color, "neutral"
+    if diff_offset < 0:
+        return f"{diff_offset:.2f}", strength_color, "strength"
+    return f"+{diff_offset:.2f}", weakness_color, "weakness"
+
+
+def render_radar_svg_fragment(
+    report: TalentTreeReport,
+    *,
+    cx: float,
+    cy: float,
+    radius: float,
+    theme: str = "circle",
+    font_family: str | None = None,
+    id_prefix: str = "radar",
+) -> str:
+    """Render an embeddable circular N-axis radar ``<g>`` fragment.
+
+    Supports ``theme="circle"`` (light sky-blue poster aesthetic) and
+    ``theme="dark"`` (matching the standalone dark radar card). All internal
+    gradient/filter IDs are prefixed with ``id_prefix`` so fragments never
+    collide when composed inside larger poster SVGs.
+    """
+    dims: list[TalentDimension] = list(report.dimensions)
+    dim_count = len(dims)
+    is_circle = (theme or "circle").strip().lower() == "circle"
+    safe_prefix = re.sub(r"[^a-zA-Z0-9_-]", "_", id_prefix) or "radar"
+
+    if dim_count <= 6:
+        label_font, value_font = 12.5, 11.5
+    elif dim_count <= 8:
+        label_font, value_font = (12.0, 11.0) if radius >= 165 else (11.5, 10.5)
+    else:
+        label_font, value_font = 10.5, 9.5
+
+    if is_circle:
+        ring_color = "#bae6fd"
+        ring_outer = "#38bdf8"
+        ring_outer_fill = "#f0f9ff"
+        ring_outer_opacity = 0.72
+        ring_alt_fill = "#0ea5e9"
+        ring_alt_opacity = 0.055
+        baseline_color = "#0284c7"
+        spoke_color = "#cbe4f8"
+        poly_stroke = "#0284c7"
+        poly_stroke_w = 2.6
+        text_primary = "#0f172a"
+        text_secondary = "#334155"
+        text_muted = "#64748b"
+        strength_col = "#059669"
+        weakness_col = "#e11d48"
+        neutral_col = "#0ea5e9"
+        vertex_ring = "#ffffff"
+        center_dot = "#38bdf8"
+    else:
+        ring_color = COLOR_RING
+        ring_outer = COLOR_RING_OUTER
+        ring_outer_fill = "#0f172a"
+        ring_outer_opacity = 0.38
+        ring_alt_fill = "#1e293b"
+        ring_alt_opacity = 0.14
+        baseline_color = COLOR_NEUTRAL_RING
+        spoke_color = COLOR_SPOKE
+        poly_stroke = COLOR_POLY_STROKE
+        poly_stroke_w = 2.5
+        text_primary = COLOR_TEXT_PRIMARY
+        text_secondary = COLOR_TEXT_SECONDARY
+        text_muted = COLOR_TEXT_MUTED
+        strength_col = COLOR_STRENGTH
+        weakness_col = COLOR_WEAKNESS
+        neutral_col = COLOR_NEUTRAL
+        vertex_ring = COLOR_BG_TOP
+        center_dot = COLOR_RING_OUTER
+
+    poly_grad_id = f"{safe_prefix}-poly-grad"
+    aura_grad_id = f"{safe_prefix}-aura-grad"
+    poly_filter_id = f"{safe_prefix}-poly-glow"
+    dot_filter_id = f"{safe_prefix}-dot-glow"
+
+    font_attr = ""
+    if font_family and font_family.strip():
+        cleaned_font = font_family.strip().replace('"', "'")
+        font_attr = f' font-family="{_esc(cleaned_font)}, {_esc(FONT_STACK)}"'
+
+    parts: list[str] = [
+        f'<g id="{safe_prefix}-root"{font_attr}>',
+        "<defs>",
+    ]
+    if is_circle:
+        parts.extend(
+            [
+                f'  <radialGradient id="{aura_grad_id}" cx="50%" cy="50%" r="50%">',
+                '    <stop offset="0%" stop-color="#38bdf8" stop-opacity="0.16"/>',
+                '    <stop offset="68%" stop-color="#bae6fd" stop-opacity="0.06"/>',
+                '    <stop offset="100%" stop-color="#f8fcff" stop-opacity="0"/>',
+                "  </radialGradient>",
+                f'  <linearGradient id="{poly_grad_id}" x1="0%" y1="0%" x2="100%" y2="100%">',
+                '    <stop offset="0%" stop-color="#0ea5e9" stop-opacity="0.34"/>',
+                '    <stop offset="52%" stop-color="#38bdf8" stop-opacity="0.24"/>',
+                '    <stop offset="100%" stop-color="#8b5cf6" stop-opacity="0.28"/>',
+                "  </linearGradient>",
+            ]
+        )
+    else:
+        parts.extend(
+            [
+                f'  <radialGradient id="{aura_grad_id}" cx="50%" cy="50%" r="50%">',
+                '    <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.16"/>',
+                '    <stop offset="55%" stop-color="#6366f1" stop-opacity="0.07"/>',
+                '    <stop offset="100%" stop-color="#0b1120" stop-opacity="0"/>',
+                "  </radialGradient>",
+                f'  <linearGradient id="{poly_grad_id}" x1="0%" y1="0%" x2="100%" y2="100%">',
+                '    <stop offset="0%" stop-color="#22d3ee" stop-opacity="0.42"/>',
+                '    <stop offset="55%" stop-color="#38bdf8" stop-opacity="0.30"/>',
+                '    <stop offset="100%" stop-color="#818cf8" stop-opacity="0.34"/>',
+                "  </linearGradient>",
+                f'  <filter id="{poly_filter_id}" x="-30%" y="-30%" width="160%" height="160%">',
+                '    <feGaussianBlur stdDeviation="5" result="blur"/>',
+                '    <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>',
+                "  </filter>",
+                f'  <filter id="{dot_filter_id}" x="-120%" y="-120%" width="340%" height="340%">',
+                '    <feGaussianBlur stdDeviation="4" result="blur"/>',
+                '    <feMerge><feMergeNode in="blur"/><feMergeNode in="SourceGraphic"/></feMerge>',
+                "  </filter>",
+            ]
+        )
+    parts.append("</defs>")
+
+    parts.append(
+        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{radius * (1.30 if is_circle else 1.45):.1f}" '
+        f'fill="url(#{aura_grad_id})"/>'
+    )
+
+    # Concentric circular grid rings (20 / 40 / 60 / 80 / 100).
+    for level in RING_LEVELS:
+        r = radius * (level / 100.0)
+        if level == 100:
+            parts.append(
+                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.2f}" '
+                f'fill="{ring_outer_fill}" fill-opacity="{ring_outer_opacity:.2f}" '
+                f'stroke="{ring_outer}" stroke-width="{1.8 if is_circle else 1.4}"/>'
+            )
+        elif level in (40, 80):
+            parts.append(
+                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.2f}" '
+                f'fill="{ring_alt_fill}" fill-opacity="{ring_alt_opacity:.3f}" '
+                f'stroke="{ring_color}" stroke-width="{1.2 if is_circle else 1.0}"/>'
+            )
+        else:
+            parts.append(
+                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r:.2f}" '
+                f'fill="none" stroke="{ring_color}" stroke-width="{1.1 if is_circle else 1.0}"/>'
+            )
+
+    # Highlighted 50-point neutral baseline ring.
+    r50 = radius * (NEUTRAL_RING / 100.0)
+    parts.append(
+        f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="{r50:.2f}" '
+        f'fill="none" stroke="{baseline_color}" stroke-width="1.6" '
+        'stroke-opacity="0.72" stroke-dasharray="6 4"/>'
+    )
+
+    if is_circle:
+        tick_angle = -math.pi / 2.0 + math.radians(18.0)
+        for level in RING_LEVELS:
+            r = radius * (level / 100.0)
+            tx, ty = _polar(cx, cy, r, tick_angle)
+            parts.append(
+                f'<text x="{tx:.1f}" y="{ty + 3.2:.1f}" text-anchor="middle" '
+                f'fill="{text_muted}" font-size="9.5" font-weight="600" opacity="0.82">{level}</text>'
+            )
+        t50_x, t50_y = _polar(cx, cy, r50, -math.pi / 2.0 - math.radians(18.0))
+        parts.append(
+            f'<text x="{t50_x:.1f}" y="{t50_y + 3.2:.1f}" text-anchor="middle" '
+            f'fill="{baseline_color}" font-size="9.5" font-weight="700" opacity="0.92">50</text>'
+        )
+    else:
+        for level in RING_LEVELS:
+            r = radius * (level / 100.0)
+            parts.append(
+                f'<text x="{cx + 6:.1f}" y="{cy - r + 11:.1f}" '
+                f'fill="{text_muted}" font-size="9.5" opacity="0.82">{level}</text>'
+            )
+        parts.append(
+            f'<text x="{cx - 6:.1f}" y="{cy - r50 - 4:.1f}" text-anchor="end" '
+            f'fill="{baseline_color}" font-size="9.5" font-weight="700" opacity="0.92">50</text>'
+        )
+
+    if dim_count == 0:
+        parts.extend(
+            [
+                f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="4.5" fill="{text_muted}"/>',
+                f'<text x="{cx:.1f}" y="{cy + 24:.1f}" text-anchor="middle" '
+                f'fill="{text_secondary}" font-size="14" font-weight="700">暂无维度数据</text>',
+                f'<text x="{cx:.1f}" y="{cy + 44:.1f}" text-anchor="middle" '
+                f'fill="{text_muted}" font-size="11.5">同步成绩后自动生成多维能力画像</text>',
+            ]
+        )
+    else:
+        vertices: list[tuple[float, float, float, TalentDimension]] = []
+        for idx, dim in enumerate(dims):
+            angle = _axis_angle(idx, dim_count)
+            ox, oy = _polar(cx, cy, radius, angle)
+            parts.append(
+                f'<line x1="{cx:.1f}" y1="{cy:.1f}" x2="{ox:.2f}" y2="{oy:.2f}" '
+                f'stroke="{spoke_color}" stroke-width="{1.3 if is_circle else 1.1}"/>'
+            )
+            score_clamped = _clamp_finite(dim.score, 0.0, 100.0, default=50.0)
+            vx, vy = _polar(cx, cy, radius * (score_clamped / 100.0), angle)
+            vertices.append((vx, vy, angle, dim))
+
+        poly_filter_attr = "" if is_circle else f' filter="url(#{poly_filter_id})"'
+        dot_filter_attr = "" if is_circle else f' filter="url(#{dot_filter_id})"'
+
+        if dim_count >= 3:
+            points_str = " ".join(f"{vx:.2f},{vy:.2f}" for vx, vy, _, _ in vertices)
+            parts.append(
+                f'<polygon points="{points_str}" fill="url(#{poly_grad_id})" '
+                f'stroke="{poly_stroke}" stroke-width="{poly_stroke_w}" '
+                f'stroke-linejoin="round"{poly_filter_attr}/>'
+            )
+        elif dim_count == 2:
+            (x1, y1, _, _), (x2, y2, _, _) = vertices[0], vertices[1]
+            parts.append(
+                f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" '
+                f'stroke="{poly_stroke}" stroke-width="2.6" '
+                f'stroke-linecap="round"{poly_filter_attr}/>'
+            )
+
+        for vx, vy, _, dim in vertices:
+            diff_str, color, kind = _format_diff_offset_for_palette(
+                dim.bias,
+                strength_color=strength_col,
+                weakness_color=weakness_col,
+                neutral_color=text_muted,
+            )
+            vcolor = neutral_col if kind == "neutral" else color
+            tooltip = (
+                f"{dim.label}: {_format_score(dim.score)} / 100 | "
+                f"personal_diff {diff_str} | n={dim.sample_count}"
+            )
+            parts.extend(
+                [
+                    "<g>",
+                    f"  <title>{_esc(tooltip)}</title>",
+                    f'  <circle cx="{vx:.2f}" cy="{vy:.2f}" r="9.5" fill="{vcolor}" fill-opacity="0.22"/>',
+                    f'  <circle cx="{vx:.2f}" cy="{vy:.2f}" r="5.5" fill="{vcolor}" '
+                    f'stroke="{vertex_ring}" stroke-width="{2.0 if is_circle else 1.4}"{dot_filter_attr}/>',
+                    f'  <circle cx="{vx:.2f}" cy="{vy:.2f}" r="1.9" fill="#ffffff"/>',
+                    "</g>",
+                ]
+            )
+
+        for _, _, angle, dim in vertices:
+            lx, y1, y2, anchor = _label_geometry(cx, cy, radius, angle, dim_count)
+            max_label_units = 9.5 if dim_count <= 6 else 8.2
+            name = _format_axis_label(dim.label or dim.key, max_label_units, compact=(dim_count >= 7))
+            score_text = _format_score(dim.score)
+            diff_str, diff_color, _ = _format_diff_offset_for_palette(
+                dim.bias,
+                strength_color=strength_col,
+                weakness_color=weakness_col,
+                neutral_color=text_muted,
+            )
+            parts.extend(
+                [
+                    f'<text x="{lx:.1f}" y="{y1:.1f}" text-anchor="{anchor}" '
+                    f'fill="{text_primary}" font-size="{label_font:.1f}" font-weight="700">'
+                    f"{_esc(name)}</text>",
+                    f'<text x="{lx:.1f}" y="{y2:.1f}" text-anchor="{anchor}" '
+                    f'font-size="{value_font:.1f}" font-weight="700">'
+                    f'<tspan fill="{text_secondary}">{_esc(score_text)}</tspan>'
+                    f'<tspan fill="{text_muted}"> · </tspan>'
+                    f'<tspan fill="{diff_color}">{_esc(diff_str)}</tspan>'
+                    "</text>",
+                ]
+            )
+
+    parts.append(f'<circle cx="{cx:.1f}" cy="{cy:.1f}" r="2.4" fill="{center_dot}"/>')
+    parts.append("</g>")
+    return "\n".join(parts)
+
+
 def _format_axis_label(raw_label: str, max_units: float, *, compact: bool = False) -> str:
     """Display compact axis label, dropping parenthetical suffix cleanly when compact or too wide."""
     cleaned = _clean_text(raw_label).strip()
@@ -503,131 +796,16 @@ def render_talent_radar_svg(report: TalentTreeReport) -> str:
         ]
     )
 
-    # Concentric circular grid rings (20 / 40 / 60 / 80 / 100).
-    for level in RING_LEVELS:
-        r = radius * (level / 100.0)
-        if level == 100:
-            fill = "rgba(15, 23, 42, 0.38)"
-            stroke = COLOR_RING_OUTER
-            sw = 1.4
-        elif level in (40, 80):
-            fill = "rgba(30, 41, 59, 0.14)"
-            stroke = COLOR_RING
-            sw = 1.0
-        else:
-            fill = "none"
-            stroke = COLOR_RING
-            sw = 1.0
-        parts.append(
-            f'<circle cx="{RADAR_CX:.1f}" cy="{RADAR_CY:.1f}" r="{r:.2f}" '
-            f'fill="{fill}" stroke="{stroke}" stroke-width="{sw}"/>'
-        )
-
-    # Highlighted 50-point neutral baseline ring.
-    r50 = radius * (NEUTRAL_RING / 100.0)
+    # Embed dark-theme radar fragment (identical geometry & styling to legacy card).
     parts.append(
-        f'<circle cx="{RADAR_CX:.1f}" cy="{RADAR_CY:.1f}" r="{r50:.2f}" '
-        f'fill="none" stroke="{COLOR_NEUTRAL_RING}" stroke-width="1.6" '
-        'stroke-opacity="0.72" stroke-dasharray="6 4"/>'
-    )
-
-    # Subtle radial ring ticks slightly right of 12 o'clock.
-    for level in RING_LEVELS:
-        r = radius * (level / 100.0)
-        parts.append(
-            f'<text x="{RADAR_CX + 5:.1f}" y="{RADAR_CY - r + 11:.1f}" '
-            f'fill="{COLOR_TEXT_MUTED}" font-size="9.5" opacity="0.78">{level}</text>'
+        render_radar_svg_fragment(
+            report,
+            cx=RADAR_CX,
+            cy=RADAR_CY,
+            radius=radius,
+            theme="dark",
+            id_prefix="standalone",
         )
-    parts.append(
-        f'<text x="{RADAR_CX + 5:.1f}" y="{RADAR_CY - r50 - 4:.1f}" '
-        f'fill="{COLOR_NEUTRAL_RING}" font-size="9.5" font-weight="600" opacity="0.88">50</text>'
-    )
-
-    # Handle empty dimensions state cleanly.
-    if dim_count == 0:
-        parts.extend(
-            [
-                f'<circle cx="{RADAR_CX:.1f}" cy="{RADAR_CY:.1f}" r="4" fill="{COLOR_TEXT_MUTED}"/>',
-                f'<text x="{RADAR_CX:.1f}" y="{RADAR_CY + 24:.1f}" text-anchor="middle" '
-                f'fill="{COLOR_TEXT_SECONDARY}" font-size="14" font-weight="600">暂无维度数据</text>',
-                f'<text x="{RADAR_CX:.1f}" y="{RADAR_CY + 44:.1f}" text-anchor="middle" '
-                f'fill="{COLOR_TEXT_MUTED}" font-size="11.5">同步成绩后自动生成多维能力画像</text>',
-            ]
-        )
-    else:
-        vertices: list[tuple[float, float, float, TalentDimension]] = []
-        # Radial spokes first (behind polygon).
-        for idx, dim in enumerate(dims):
-            angle = _axis_angle(idx, dim_count)
-            ox, oy = _polar(RADAR_CX, RADAR_CY, radius, angle)
-            parts.append(
-                f'<line x1="{RADAR_CX:.1f}" y1="{RADAR_CY:.1f}" x2="{ox:.2f}" y2="{oy:.2f}" '
-                f'stroke="{COLOR_SPOKE}" stroke-width="1.1"/>'
-            )
-            score_clamped = _clamp_finite(dim.score, 0.0, 100.0, default=50.0)
-            vx, vy = _polar(RADAR_CX, RADAR_CY, radius * (score_clamped / 100.0), angle)
-            vertices.append((vx, vy, angle, dim))
-
-        # Filled translucent radar polygon (for >= 3 axes) or connecting line (for 2 axes).
-        if dim_count >= 3:
-            points_str = " ".join(f"{vx:.2f},{vy:.2f}" for vx, vy, _, _ in vertices)
-            parts.append(
-                f'<polygon points="{points_str}" fill="url(#poly-grad)" '
-                f'stroke="{COLOR_POLY_STROKE}" stroke-width="2.5" '
-                'stroke-linejoin="round" filter="url(#poly-glow)"/>'
-            )
-        elif dim_count == 2:
-            (x1, y1, _, _), (x2, y2, _, _) = vertices[0], vertices[1]
-            parts.append(
-                f'<line x1="{x1:.2f}" y1="{y1:.2f}" x2="{x2:.2f}" y2="{y2:.2f}" '
-                f'stroke="{COLOR_POLY_STROKE}" stroke-width="2.6" '
-                'stroke-linecap="round" filter="url(#poly-glow)"/>'
-            )
-
-        # Glowing vertices.
-        for vx, vy, _, dim in vertices:
-            diff_str, color, _ = _format_personal_diff_offset(dim.bias)
-            vcolor = COLOR_NEUTRAL if color == COLOR_TEXT_MUTED else color
-            tooltip = (
-                f"{dim.label}: {_format_score(dim.score)} / 100 | "
-                f"personal_diff {diff_str} | n={dim.sample_count}"
-            )
-            parts.extend(
-                [
-                    "<g>",
-                    f"  <title>{_esc(tooltip)}</title>",
-                    f'  <circle cx="{vx:.2f}" cy="{vy:.2f}" r="9.5" fill="{vcolor}" opacity="0.20"/>',
-                    f'  <circle cx="{vx:.2f}" cy="{vy:.2f}" r="5.2" fill="{vcolor}" '
-                    f'stroke="{COLOR_BG_TOP}" stroke-width="1.4" filter="url(#dot-glow)"/>',
-                    f'  <circle cx="{vx:.2f}" cy="{vy:.2f}" r="1.9" fill="#f8fafc"/>',
-                    "</g>",
-                ]
-            )
-
-        # Axis labels: dimension name on line 1, score + personal_diff bias on line 2.
-        for idx, (_, _, angle, dim) in enumerate(vertices):
-            lx, y1, y2, anchor = _label_geometry(RADAR_CX, RADAR_CY, radius, angle, dim_count)
-            max_label_units = 9.5 if dim_count <= 6 else 8.2
-            name = _format_axis_label(dim.label or dim.key, max_label_units, compact=(dim_count >= 7))
-            score_text = _format_score(dim.score)
-            diff_str, diff_color, _ = _format_personal_diff_offset(dim.bias)
-            parts.extend(
-                [
-                    f'<text x="{lx:.1f}" y="{y1:.1f}" text-anchor="{anchor}" '
-                    f'fill="{COLOR_TEXT_PRIMARY}" font-size="{label_font:.1f}" font-weight="600">'
-                    f"{_esc(name)}</text>",
-                    f'<text x="{lx:.1f}" y="{y2:.1f}" text-anchor="{anchor}" '
-                    f'font-size="{value_font:.1f}" font-weight="700">'
-                    f'<tspan fill="{COLOR_TEXT_SECONDARY}">{_esc(score_text)}</tspan>'
-                    f'<tspan fill="{COLOR_TEXT_MUTED}"> · </tspan>'
-                    f'<tspan fill="{diff_color}">{_esc(diff_str)}</tspan>'
-                    "</text>",
-                ]
-            )
-
-    # Center crosshair dot.
-    parts.append(
-        f'<circle cx="{RADAR_CX:.1f}" cy="{RADAR_CY:.1f}" r="2.2" fill="{COLOR_RING_OUTER}"/>'
     )
 
     # Footer section.
@@ -1150,6 +1328,7 @@ def render_talent_radar(
 
 __all__ = [
     "clear_font_cache",
+    "render_radar_svg_fragment",
     "render_talent_radar",
     "render_talent_radar_png",
     "render_talent_radar_svg",
