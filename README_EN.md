@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2.0%2B-6366F1?style=flat-square&logoColor=white" alt="MCP 2.0+" />
   <img src="https://img.shields.io/badge/Data-DivingFish%20%7C%20LXNS%20%7C%20DXRating-0EA5E9?style=flat-square" alt="Data Sources" />
-  <img src="https://img.shields.io/badge/Tests-193%20passed-22C55E?style=flat-square" alt="Tests" />
+  <a href="https://github.com/superguyDiluc/maimai-recommender-mcp/actions/workflows/ci.yml"><img src="https://github.com/superguyDiluc/maimai-recommender-mcp/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="License: MIT" />
 </p>
 
@@ -55,10 +55,11 @@
 
 | Feature | How It Helps You |
 | :--- | :--- |
-| **🕸️ 7-Axis Personal Talent Radar** | Uses dynamic catalog-calibrated conditional percentiles (removing difficulty and SD/DX skew) across **7 axes** — **Tap / Slide / Hold & Touch / Break Density / Notes Stamina / Fast BPM / Slow & Mid BPM** — with `w_level` main-band weighting and B50-only positive-affinity traction. Automatically falls back to clean vector SVG on headless Linux hosts without CJK fonts. |
-| **📊 Tiered Push Lists & Floor Priority** | Groups recommendations by every **`0.1` constant tier** with smooth step-ladder milestones and adaptive 14-bucket `dist` recall (`SSS / SS / S+` on high-`ds` tiers). `pool="auto"` prioritizes whichever pool has the **lower floor**, and reports remaining **B35/B15 empty slots** plus slot-fill gains without downgrading anchors. |
-| **👥 One-Click Peer B50 Staples** | See which B35 & B15 songs players in your target Rating bracket rely on most, annotated against your own scores (**In B50 / Ready to Patch / Unplayed**). Narrow brackets auto-tighten fallback tolerance and display the aggregated peer Rating range. |
-| **🔌 Smart Routing, Multi-Platform Sync & Aliases** | Syncs from **Diving-Fish**, **LXNS** (both `developer` and `personal` API tokens), or **CN arcade login QR**. Built-in **smart split routing** keeps CN endpoints direct, sends overseas DXRating over HTTP/SOCKS5 proxy with automatic graceful timeout fallback, and merges public LXNS **CN community nicknames** out of the box. |
+| **🎨 `circle`-Theme Posters + `structuredContent`** | All 4 core analytics tools render crisp maimai DX `circle`-theme posters via **SVG + `resvg-py`** (Rust engine, ~0.3–1.2s) with **4-source jacket fallback + 12h SQLite negative cache**, automatic **Noto Sans CJK SC** download (SIL OFL 1.1) when system CJK fonts are absent, and PNG→WebP auto-switching over 1.2MB. Supports `output_format="both" \| "image" \| "text"` (default `"both"`) plus standard MCP **`structuredContent`**. |
+| **🕸️ 7-Axis Personal Talent Radar** | Uses dynamic catalog-calibrated conditional percentiles across **7 axes** — **Tap / Slide / Hold & Touch / Break Density / Notes Stamina / Fast BPM / Slow & Mid BPM** — with `w_level` weighting and B50-only positive-affinity traction. B50-only disclaimers are **pinned to the top**, and `"image"` mode returns a concise summary without repeating the 7-row markdown table. |
+| **📊 Tiered Push Lists & Floor Priority** | Groups recommendations by every **`0.1` constant tier** with smooth step-ladder milestones and adaptive 14-bucket `dist` recall. `pool="auto"` prioritizes whichever pool has the **lower floor**, and reports remaining **B35/B15 empty slots** plus slot-fill gains without downgrading anchors. |
+| **👥 One-Click Peer B50 Staples** | Generates dual-section 5-column B35 & B15 homework posters for your target Rating bracket with clear **In B50 / Ready to Patch / Unplayed** card states, backed by L2 friends, L3 snapshots, or zero-config L1 global fallback. |
+| **🔌 Smart Split Routing, System CA & QR Sync** | Syncs from **Diving-Fish**, **LXNS** (`developer` / `personal`), or **CN arcade QR** (`--extra qr` now bundles `opencv-python-headless` + `ARCADE_PROXY`). Features **symmetric domestic fallback** (retrying via proxy once on connect/timeout/`SSL: WRONG_VERSION_NUMBER`) and merges OS trust store + `SSL_CERT_FILE` + `CUSTOM_CA_BUNDLE` + `certifi`. |
 
 ---
 
@@ -92,10 +93,10 @@ Just chat naturally — your AI picks the right tool automatically:
 
 | Try Asking… | Tool | What It Does |
 | :--- | :--- | :--- |
-| *"Show my maimai talent radar chart"* | `get_player_talent_tree` | Analyzes your **7-axis** strengths/weaknesses, B35/B15 floors & empty slots, and returns a circular radar image off the event loop (PNG or SVG fallback). |
-| *"Recommend songs to reach 15000"*<br>*"Show only 13.7–13.8 B15 charts"* | `recommend_by_ds_tiers` | Builds per-`0.1` tiered push lists with lower-floor `pool="auto"` priority, smooth step-ladder targets, adaptive `dist` recall, quick-patch, or weakness-training modes. |
-| *"What B50 songs do 14500 players play?"* | `get_peer_b50_reference` | Generates high-frequency B35/B15 reference staples for any 500-Rating bracket with your status attached. |
-| *"Is song XXX good for me to push?"* | `explain_chart_fit` | Single-chart checkup showing official vs. global vs. personal difficulty and exact Rating gains per rank. |
+| *"Show my maimai talent radar chart"* | `get_player_talent_tree` | Renders the `1440×920` `circle`-theme talent poster (7-axis radar + tag bars + Top 3 representative jackets), top-pinned B50-only notice, and `structuredContent`. |
+| *"Recommend songs to reach 15000"*<br>*"Show only 13.7–13.8 B15 charts"* | `recommend_by_ds_tiers` | Builds per-`0.1` tiered push lists, 5-column real-jacket poster (`max_tiers`, default 5), milestone bar, and `structuredContent`. |
+| *"What B50 songs do 14500 players play?"* | `get_peer_b50_reference` | Generates dual-section B35/B15 homework posters and `structuredContent` with distinct In B50 / Patchable / Unplayed visual states. |
+| *"Is song XXX good for me to push?"* | `explain_chart_fit` | Renders the `1120×480` shareable single-chart checkup card (3-point DS/Fit/Personal scale + gain math + verdict) and `structuredContent`. |
 | *"Sync my latest Diving-Fish / LXNS scores"*<br>*"Update my scores with this CN QR"* | `sync_player_data` | Pulls and saves your latest scores and song catalog locally. |
 | *"Add friend xxx as a peer / refresh peers"* | `manage_peer_group` | Lists, adds, removes, and refreshes public B50 accounts used for L2 peer references. |
 | *"Block this song / exclude stamina charts"* | `manage_blacklist` | Lists, blocks, or unblocks charts and canonical DXRating tags from future recommendations. |
@@ -123,7 +124,7 @@ uv sync
 uv sync --extra qr
 ```
 
-> Lets you sync scores using a CN arcade login QR string. To decode QR **images** automatically, also install `opencv-python-headless` or `pyzbar`.
+> Bundles both `maimai-py` and `opencv-python-headless` (precompiled wheel, no system `libzbar0` needed) for QR strings and image decoding. Set `ARCADE_PROXY` if cloud egress IPs are blocked by the CN title server.
 
 </details>
 
@@ -140,10 +141,18 @@ Copy `.env.example` to `.env` and fill in your preferred score tracker:
 | `LXNS_API_TOKEN` | Optional | — | Your LXNS API token |
 | `LXNS_TOKEN_TYPE` | Optional | `developer` | `developer` (`Authorization` + `/maimai/player/{fc}/...`) or `personal` (`X-User-Token` + `/user/maimai/player/...`) |
 | `ENABLE_LXNS_ALIASES` | Optional | `true` | Merge public LXNS CN song nicknames (no token required) |
-| `NETWORK_MODE` | Optional | `auto` | Smart routing: `auto` (CN direct, overseas via proxy), `direct`, or `proxy_all` |
-| `OVERSEAS_PROXY` | Optional | *Auto-detect* | HTTP/SOCKS5 proxy for overseas DXRating (e.g. `socks5://127.0.0.1:7897`); gracefully degrades on timeout without blocking core sync |
+| `DEFAULT_OUTPUT_FORMAT` | Optional | `both` | Default output channel for the 4 core tools: `both` (poster + markdown), `image` (poster + concise summary), or `text` |
+| `IMAGE_FORMAT` | Optional | `auto` | Poster image format: `auto` (lossless PNG ≤ 1.2MB, WebP q=90 above) \| `png` \| `webp` |
+| `OUTPUT_DIR` | Optional | *`DATA_DIR/renders`* | Output directory when `save_to_file=true` (`0600` perms on POSIX) |
+| `AUTO_DOWNLOAD_FONTS` | Optional | `true` | Auto-download open-source **Noto Sans CJK SC** (SIL OFL 1.1) into `${DATA_DIR}/assets/fonts/` when no system CJK font is found |
+| `CARD_FONT_DIR` | Optional | — | Optional directory of custom `.ttf`/`.otf`/`.ttc` fonts (higher priority than cache/system/download) |
+| `COVER_BASE_URLS` | Optional | — | Optional comma-separated jacket mirror templates (`{base_id}`, `{df_id}`, `{df_id_5}`, `{base_id_5}`, `{image_name}`) |
+| `NETWORK_MODE` | Optional | `auto` | Symmetric smart routing: `auto` (CN direct with 1x proxy fallback incl. SSL errors; overseas via proxy), `direct`, or `proxy_all` |
+| `OVERSEAS_PROXY` | Optional | *Auto-detect* | HTTP/SOCKS5 proxy for overseas DXRating and domestic fallback (e.g. `socks5://127.0.0.1:7897`) |
+| `ARCADE_PROXY` | Optional | *Fallback* | Dedicated residential/arcade proxy for CN QR sync when cloud IPs are blocked |
+| `CUSTOM_CA_BUNDLE` | Optional | — | Extra CA bundle file/dir (also merges OS trust store, `SSL_CERT_FILE`, `SSL_CERT_DIR`, and `certifi`) |
 | `DIVING_FISH_BASE_URL` / `LXNS_BASE_URL` / `DXRATING_DATA_URL` | Optional | Official URLs | Optional mirror or reverse-proxy endpoint overrides |
-| `RADAR_FONT_PATH` | Optional | *Auto-detect* | Custom CJK font file path for Pillow PNG radar rendering (falls back to SVG when unavailable) |
+| `RADAR_FONT_PATH` | Optional | *Auto-detect* | Custom CJK font file path (highest priority) |
 | `QR_ALLOW_LOCAL_FILE` | Optional | *By transport* | Allow local file paths in `qr_payload` (`true` on `stdio`, `false` on `streamable-http` by default) |
 | `QR_MAX_IMAGE_BYTES` | Optional | `5242880` | Max allowed QR image size in bytes (local file or decoded base64, default 5 MiB) |
 | `MCP_TRANSPORT` | Optional | `stdio` | `stdio` (local) or `streamable-http` (remote) |

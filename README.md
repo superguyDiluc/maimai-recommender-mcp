@@ -16,7 +16,7 @@
   <img src="https://img.shields.io/badge/Python-3.11%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.11+" />
   <img src="https://img.shields.io/badge/MCP-2.0%2B-6366F1?style=flat-square&logoColor=white" alt="MCP 2.0+" />
   <img src="https://img.shields.io/badge/Data-水鱼%20%7C%20落雪%20%7C%20DXRating-0EA5E9?style=flat-square" alt="Data Sources" />
-  <img src="https://img.shields.io/badge/Tests-193%20passed-22C55E?style=flat-square" alt="Tests" />
+  <a href="https://github.com/superguyDiluc/maimai-recommender-mcp/actions/workflows/ci.yml"><img src="https://github.com/superguyDiluc/maimai-recommender-mcp/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/License-MIT-F59E0B?style=flat-square" alt="License: MIT" />
 </p>
 
@@ -55,10 +55,11 @@
 
 | 功能模块 | 能为你做什么 |
 | :--- | :--- |
-| **🕸️ 个人天赋树 & 7 维能力雷达图** | 基于本地全量曲库分位数动态标定（消除高低难度/SD-DX 偏差），从 **点击底力 / 星星滑键 / 长条触控 / 绝赞密度 / 耐力物量 / 高速爆发 / 低中速控准** **7 个维度**画出专属**圆形能力雷达图**（支持定数贴合权重 `w_level` 与 B50-only 正向优势牵引；无中文字体环境自动回退高清矢量 SVG）。 |
+| **🎨 `circle` 精装海报 + 双通道结构化输出** | 4 个核心分析工具均基于 **SVG + `resvg-py`**（Rust 底层 ~0.3–1.2s）生成舞萌经典浅蓝清新风海报（自动拉取**四源兜底真曲绘 + 12h 负缓存**，无中文字体时自动按需下载开源思源黑体 **Noto Sans CJK SC**，超 1.2MB 自动转 WebP）。统一支持 `output_format="both" \| "image" \| "text"`（默认 `"both"`），并透传标准 MCP **`structuredContent`** 供下游零正则消费。 |
+| **🕸️ 个人天赋树 & 7 维能力雷达图** | 基于本地全量曲库分位数动态标定（消除高低难度/SD-DX 偏差），从 **点击底力 / 星星滑键 / 长条触控 / 绝赞密度 / 耐力物量 / 高速爆发 / 低中速控准** **7 个维度**画出专属圆形雷达图与代表曲海报；B50-only 局限性提示始终**置顶展示**，`image` 模式返回极简摘要杜绝图/表重复。 |
 | **📊 按定数分档推歌（拒绝低分刷屏）** | 每 `0.1` 定数单独成档，自动平滑拆解阶段目标，并结合 14 档全网成绩分布自适应召回（高定数自动切换 `SSS / SS / S+` 率）。`pool="auto"` 自动优先推送**地板更低**的池子，未满 50 首时提示 B35/B15 **剩余空槽数与补槽收益**。 |
-| **👥 一键抄同分段 B50 作业** | 想知道同分段或高一点分段的人都在靠哪些歌上分？一键列出该分段出现频率最高的 B35 / B15 热门吃分曲，并自动对照你的成绩标出**「已进 B50 / 打过可补分 / 还没打过」**。支持添加群友或大佬的公开查分账号一起参考，窄区间自动收窄邻近容差并标注聚合 Rating 范围，没加好友也能用全网数据开箱即用。 |
-| **🔌 多平台导分、智能分流 & 中文别名** | 支持从 **水鱼查分器**、**落雪查分器**（支持开发者密钥与个人 API 密钥 `LXNS_TOKEN_TYPE=personal`）或 **国服机台登录二维码** 更新成绩；内置 **防呆网络分流**（国内直连、海外 DXRating 自动走 HTTP/SOCKS5 代理且超时自动优雅降级），并默认融合落雪免鉴权**国服中文外号别名库**。 |
+| **👥 一键抄同分段 B50 作业** | 想知道同分段或高一点分段的人都在靠哪些歌上分？一键生成 B35 / B15 双区 5 列高频作业海报与清单，并标注**「已进 B50 / 打过可补分 / 还没打过」**。支持添加群友公开账号参考，没加好友也能用全网数据开箱即用。 |
+| **🔌 多平台导分、智能分流 & 系统证书** | 支持 **水鱼**、**落雪**（`developer` / `personal`）或 **国服机台登录二维码**（`--extra qr` 已内置 `opencv-python-headless` 与 `ARCADE_PROXY` 代理支持）；内置**双向对称网络分流**（国内直连失败含 `SSL: WRONG_VERSION_NUMBER` 自动 1x 回退代理），并合并系统 CA / `SSL_CERT_FILE` / `CUSTOM_CA_BUNDLE` 与 `certifi`。 |
 
 ---
 
@@ -92,10 +93,10 @@
 
 | 你可以对 AI 说… | 对应功能 | 作用说明 |
 | :--- | :--- | :--- |
-| 「看看我的舞萌天赋树 / 能力雷达图」 | `get_player_talent_tree` | 分析你的 **7 维**强弱项、B35/B15 地板缺口与空槽收益，并异步生成高清圆形雷达图（无中文字体时自动回退 SVG）。 |
-| 「我想冲 15000，推荐几个定数档的歌」<br>「只看 13.7 到 13.8 的 B15 新歌」 | `recommend_by_ds_tiers` | 按每 `0.1` 定数分档推歌；`pool="auto"` 地板低者优先，支持平滑阶梯目标、自选定数区间、补分曲或短板曲。 |
-| 「14500 分段的人 B50 都在打什么歌？」 | `get_peer_b50_reference` | 一键生成目标分段的高频 B35 / B15 参考榜，并标注你哪些已经打过、哪些还没吃分。 |
-| 「帮我看看《XXX》适不适合我打，能涨几分？」 | `explain_chart_fit` | 单曲深度体检：告诉你这首歌算不算水谱、贴不贴合你的手感、打到各个评级能净涨多少分。 |
+| 「看看我的舞萌天赋树 / 能力雷达图」 | `get_player_talent_tree` | 输出 `1440×920` 浅蓝 `circle` 天赋树海报（7 维雷达 + Tag 偏移 + Top 3 代表曲）、置顶 B50-only 提示与 `structuredContent`。 |
+| 「我想冲 15000，推荐几个定数档的歌」<br>「只看 13.7 到 13.8 的 B15 新歌」 | `recommend_by_ds_tiers` | 按每 `0.1` 定数分档推歌，输出 5 列真曲绘海报（`max_tiers` 默认 5）、阶梯进度条与 `structuredContent`；`pool="auto"` 地板低者优先。 |
+| 「14500 分段的人 B50 都在打什么歌？」 | `get_peer_b50_reference` | 输出 B35/B15 双区高频作业海报与 `structuredContent`，清晰区分已入 B50 / 可补分 / 未游玩必抄状态。 |
+| 「帮我看看《XXX》适不适合我打，能涨几分？」 | `explain_chart_fit` | 输出 `1120×480` 单曲深度体检分享卡（三维定数对比尺 + 涨分测算 + 结论）与 `structuredContent`。 |
 | 「同步一下我最新的水鱼 / 落雪成绩」<br>「用这个国服二维码更新我的成绩」 | `sync_player_data` | 从水鱼、落雪或国服登录二维码更新本地保存的最新成绩与曲库数据。 |
 | 「把群友 xxx 加进参考榜 / 刷新标杆玩家成绩」 | `manage_peer_group` | 查看、添加、移除并刷新同分段参考好友（L2 标杆玩家）的公开 B50。 |
 | 「把这首歌 / 某类标签拉黑别再推了」 | `manage_blacklist` | 查看、拉黑或取消拉黑不想打的曲目和社区谱面标签（如错位、纵连、体力谱等）。 |
@@ -123,7 +124,7 @@ uv sync
 uv sync --extra qr
 ```
 
-> 安装后可直接发送国服机台登录二维码内容来更新成绩；如果想直接发二维码**图片**让插件自动识别，请再额外安装 `opencv-python-headless` 或 `pyzbar`。
+> 已内置 `maimai-py` 与 `opencv-python-headless`（纯预编译 wheel，无需系统 `libzbar0`），可直接发送国服登录码或二维码图片更新成绩。若云主机 IP 被华立拦截，请在 `.env` 中配置 `ARCADE_PROXY`。
 
 </details>
 
@@ -140,10 +141,18 @@ uv sync --extra qr
 | `LXNS_API_TOKEN` | 可选 | — | 落雪 API 密钥 |
 | `LXNS_TOKEN_TYPE` | 可选 | `developer` | 落雪密钥类型：`developer`（开发者密钥）或 `personal`（网页个人中心创建的个人 API 密钥） |
 | `ENABLE_LXNS_ALIASES` | 可选 | `true` | 是否自动融合落雪免鉴权国服中文别名库（方便搜外号） |
-| `NETWORK_MODE` | 可选 | `auto` | 防呆网络分流：`auto`（国内水鱼/落雪强制直连、海外 DXRating 自动走代理）｜ `direct` ｜ `proxy_all` |
-| `OVERSEAS_PROXY` | 可选 | *自动检测* | 海外代理地址（支持 HTTP / SOCKS5，如 `socks5://127.0.0.1:7897`）；留空自动读取系统 `HTTPS_PROXY`/`ALL_PROXY`，连不上时也会自动优雅降级不阻断主同步 |
+| `DEFAULT_OUTPUT_FORMAT` | 可选 | `both` | 4 个核心工具默认输出通道：`both`（海报 + 文本）｜ `image`（海报 + 极简摘要）｜ `text`（纯文本） |
+| `IMAGE_FORMAT` | 可选 | `auto` | 海报图片格式：`auto`（≤ 1.2MB 无损 PNG，超体积自动转 WebP q=90）｜ `png` ｜ `webp` |
+| `OUTPUT_DIR` | 可选 | *默认 `DATA_DIR/renders`* | 工具传入 `save_to_file=true` 时的海报落盘目录（POSIX 权限 `0600`） |
+| `AUTO_DOWNLOAD_FONTS` | 可选 | `true` | 本机无 CJK 字体时是否自动下载开源 **Noto Sans CJK SC**（SIL OFL 1.1）到 `${DATA_DIR}/assets/fonts/` |
+| `CARD_FONT_DIR` | 可选 | — | 自定义字体目录（优先于自动下载和系统字体） |
+| `COVER_BASE_URLS` | 可选 | — | 自定义曲绘镜像模板（逗号分隔，支持 `{base_id}` / `{df_id}` / `{df_id_5}` / `{base_id_5}` / `{image_name}`） |
+| `NETWORK_MODE` | 可选 | `auto` | 防呆双向网络分流：`auto`（国内直连、失败含 SSL 握手异常自动 1x 回退代理；海外优先代理）｜ `direct` ｜ `proxy_all` |
+| `OVERSEAS_PROXY` | 可选 | *自动检测* | 海外及回退代理地址（支持 HTTP / SOCKS5，如 `socks5://127.0.0.1:7897`）；留空自动读取系统 `HTTPS_PROXY`/`ALL_PROXY` |
+| `ARCADE_PROXY` | 可选 | *继承回退* | 国服机台二维码专用代理（如家宽代理，用于规避云主机 IP 拦截） |
+| `CUSTOM_CA_BUNDLE` | 可选 | — | 企业/代理根证书文件或目录（插件同时自动合并系统 CA、`SSL_CERT_FILE`、`SSL_CERT_DIR` 与 `certifi`） |
 | `DIVING_FISH_BASE_URL` / `LXNS_BASE_URL` / `DXRATING_DATA_URL` | 可选 | 官方地址 | 可选反代或国内镜像覆写地址 |
-| `RADAR_FONT_PATH` | 可选 | *自动探测* | 自定义中文字体文件路径（用于 Pillow 渲染 PNG 雷达图；无中文字体时自动回退矢量 SVG） |
+| `RADAR_FONT_PATH` | 可选 | *自动探测* | 自定义单个中文字体文件路径（最高优先级） |
 | `QR_ALLOW_LOCAL_FILE` | 可选 | *按传输自动* | 是否允许 `qr_payload` 读本地图片路径（`stdio` 默认 `true`，远端 `streamable-http` 默认 `false` 防任意文件读取） |
 | `QR_MAX_IMAGE_BYTES` | 可选 | `5242880` | 二维码图片最大允许体积（字节，默认 5 MiB） |
 | `MCP_TRANSPORT` | 可选 | `stdio` | 连接方式：本地用 `stdio`，远端服务用 `streamable-http` |
