@@ -158,6 +158,12 @@ class DXRatingAdapter(TagAdapter):
                 continue
             dx_song_id = str(song.get("id") or "")
             title = str(song.get("title") or "")
+            raw_image = song.get("imageName")
+            image_name = (
+                raw_image.strip()
+                if isinstance(raw_image, str) and raw_image.strip()
+                else None
+            )
             song_aliases = _dedupe_preserve_order(aliases_by_song_id.get(dx_song_id, []))
 
             for sheet in song.get("sheets") or []:
@@ -180,7 +186,7 @@ class DXRatingAdapter(TagAdapter):
                     raw_tags = tags_by_song_key.get((dx_song_id, raw_type, raw_diff), [])
                 sheet_tags = _dedupe_preserve_order(raw_tags)
 
-                if not sheet_tags and not song_aliases:
+                if not sheet_tags and not song_aliases and not image_name:
                     continue
 
                 internal_id = sheet.get("internalId")
@@ -200,6 +206,7 @@ class DXRatingAdapter(TagAdapter):
                         source_song_id=source_song_id,
                         tags=sheet_tags,
                         aliases=song_aliases,
+                        image_name=image_name,
                     )
                 )
 

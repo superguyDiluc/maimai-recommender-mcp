@@ -41,6 +41,7 @@ class ChartTagsPayload(BaseModel):
     source_song_id: str | None = None
     tags: list[str] = Field(default_factory=list)
     aliases: list[str] = Field(default_factory=list)
+    image_name: str | None = None
 
 
 class CatalogAdapter(ABC):

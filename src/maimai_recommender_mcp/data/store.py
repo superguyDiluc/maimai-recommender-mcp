@@ -34,6 +34,17 @@ class CacheMeta:
     ttl_sec: int
 
 
+@dataclass(frozen=True)
+class CoverCacheEntry:
+    """Metadata row for cached song jackets and negative 404 entries."""
+
+    cover_key: str
+    status: str
+    file_path: str | None
+    updated_at: float
+    ttl_sec: int
+
+
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS cache_meta (
     key TEXT PRIMARY KEY,
@@ -144,6 +155,14 @@ CREATE TABLE IF NOT EXISTS playlists (
 );
 
 CREATE INDEX IF NOT EXISTS idx_playlists_account ON playlists(account_key);
+
+CREATE TABLE IF NOT EXISTS cover_cache (
+    cover_key TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    file_path TEXT,
+    updated_at REAL NOT NULL,
+    ttl_sec INTEGER NOT NULL
+);
 """
 
 
@@ -263,6 +282,58 @@ class SQLiteStore:
             return False
         current = time.time() if now is None else float(now)
         return (current - meta.updated_at) < meta.ttl_sec
+
+    # ------------------------------------------------------------------
+    # Cover jacket cache & negative cache (404 TTL)
+    # ------------------------------------------------------------------
+
+    def get_cover_cache(self, cover_key: str) -> CoverCacheEntry | None:
+        row = self._conn.execute(
+            "SELECT cover_key, status, file_path, updated_at, ttl_sec FROM cover_cache WHERE cover_key = ?",
+            (cover_key,),
+        ).fetchone()
+        if row is None:
+            return None
+        return CoverCacheEntry(
+            cover_key=str(row["cover_key"]),
+            status=str(row["status"]),
+            file_path=str(row["file_path"]) if row["file_path"] is not None else None,
+            updated_at=float(row["updated_at"]),
+            ttl_sec=int(row["ttl_sec"]),
+        )
+
+    def set_cover_cache(
+        self,
+        cover_key: str,
+        *,
+        status: str,
+        file_path: str | None = None,
+        ttl_sec: int,
+        updated_at: float | None = None,
+    ) -> None:
+        if status not in ("ok", "not_found"):
+            raise ValueError(f"Invalid cover_cache status: {status!r} (expected 'ok' or 'not_found')")
+        ts = time.time() if updated_at is None else float(updated_at)
+        self._conn.execute(
+            """
+            INSERT INTO cover_cache (cover_key, status, file_path, updated_at, ttl_sec)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(cover_key) DO UPDATE SET
+                status = excluded.status,
+                file_path = excluded.file_path,
+                updated_at = excluded.updated_at,
+                ttl_sec = excluded.ttl_sec
+            """,
+            (cover_key, status, file_path, ts, int(ttl_sec)),
+        )
+        self._conn.commit()
+
+    def is_cover_negative_cached(self, cover_key: str, *, now: float | None = None) -> bool:
+        entry = self.get_cover_cache(cover_key)
+        if entry is None or entry.status != "not_found":
+            return False
+        current = time.time() if now is None else float(now)
+        return (current - entry.updated_at) < entry.ttl_sec
 
     # ------------------------------------------------------------------
     # Canonical charts catalog
@@ -936,4 +1007,4 @@ class SQLiteStore:
             return cursor.rowcount > 0
 
 
-__all__ = ["CacheMeta", "SQLiteStore"]
+__all__ = ["CacheMeta", "CoverCacheEntry", "SQLiteStore"]

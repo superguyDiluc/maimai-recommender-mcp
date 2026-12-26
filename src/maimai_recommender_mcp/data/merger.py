@@ -184,7 +184,12 @@ def _merge_tags_into_charts(
 
         new_tags = _dedupe_merge([], payload.tags)
         new_aliases = _dedupe_merge(chart.aliases, payload.aliases)
-        charts[idx] = chart.model_copy(update={"tags": new_tags, "aliases": new_aliases})
+        updates: dict[str, Any] = {"tags": new_tags, "aliases": new_aliases}
+        if payload.image_name and payload.image_name.strip():
+            new_source_ids = dict(chart.source_ids)
+            new_source_ids["dxrating_image"] = payload.image_name.strip()
+            updates["source_ids"] = new_source_ids
+        charts[idx] = chart.model_copy(update=updates)
         matched += 1
     return matched
 
@@ -341,6 +346,10 @@ class CatalogMerger:
                 for chart in fresh_charts:
                     prev = existing_by_uid.get(chart.chart_uid)
                     if prev is not None:
+                        merged_source_ids = dict(chart.source_ids)
+                        prev_dx_image = prev.source_ids.get("dxrating_image")
+                        if prev_dx_image and "dxrating_image" not in merged_source_ids:
+                            merged_source_ids["dxrating_image"] = prev_dx_image
                         chart = chart.model_copy(
                             update={
                                 "fit_diff": prev.fit_diff,
@@ -352,6 +361,7 @@ class CatalogMerger:
                                 "dist": prev.dist,
                                 "tags": prev.tags,
                                 "aliases": _dedupe_merge(prev.aliases, chart.aliases),
+                                "source_ids": merged_source_ids,
                             }
                         )
                     charts.append(chart)
