@@ -246,7 +246,7 @@ def _mock_player_b50(username: str, *, sd: list[dict[str, Any]], dx: list[dict[s
 
 
 def _assert_markdown_only(result: Any) -> str:
-    """Ensure tool responses never leak JSON fences or duplicate structuredContent."""
+    """Ensure utility tool responses return markdown without JSON fences or structuredContent."""
     assert not result.is_error
     assert result.structured_content is None
     assert len(result.content) >= 1
@@ -254,6 +254,32 @@ def _assert_markdown_only(result: Any) -> str:
     text = result.content[0].text
     assert "```json" not in text
     return text
+
+
+def _assert_dual_channel(
+    result: Any,
+    *,
+    expect_image: bool,
+    tool_name: str,
+) -> tuple[str, dict[str, Any]]:
+    """Verify core analytics tool returns standard MCP content + compact structuredContent."""
+    assert not result.is_error
+    assert isinstance(result.structured_content, dict)
+    assert result.structured_content.get("tool") == tool_name
+    assert len(result.content) >= 1
+    assert isinstance(result.content[0], mt.TextContent)
+    text = result.content[0].text
+    assert "```json" not in text
+    serialized = json.dumps(result.structured_content, ensure_ascii=False)
+    assert "data:image/" not in serialized
+    assert "<svg" not in serialized
+    if expect_image:
+        assert len(result.content) == 2
+        assert isinstance(result.content[1], mt.ImageContent)
+        assert result.content[1].mime_type in ("image/png", "image/webp", "image/svg+xml")
+    else:
+        assert len(result.content) == 1
+    return text, result.structured_content
 
 
 def _find_numeric_bounds(prop_schema: dict[str, Any]) -> tuple[float | int | None, float | int | None]:
@@ -329,6 +355,11 @@ async def test_server_registers_eight_tools_with_schemas_and_annotations() -> No
     assert _find_numeric_bounds(rec_props["target_rating"]) == (1000, 20000)
     assert _find_numeric_bounds(rec_props["ds_min"]) == (1.0, 16.0)
     assert _find_numeric_bounds(rec_props["ds_max"]) == (1.0, 16.0)
+    assert _find_numeric_bounds(rec_props["max_tiers"]) == (1, 10)
+    for core_name in ("get_player_talent_tree", "get_peer_b50_reference", "recommend_by_ds_tiers", "explain_chart_fit"):
+        core_props = by_name[core_name].input_schema["properties"]
+        assert "output_format" in core_props
+        assert "save_to_file" in core_props
 
     # Verify canonical 21 DXRating tags appear in all tag-filtering parameter descriptions.
     for tool_name, param_name in (
@@ -386,6 +417,7 @@ async def test_end_to_end_all_eight_tools(tmp_path: Path) -> None:
         diving_fish_username="alice",
         diving_fish_import_token="secret-token-alice",
         default_provider="diving_fish",
+        auto_download_fonts=False,
     )
 
     alice_records = {
@@ -434,6 +466,12 @@ async def test_end_to_end_all_eight_tools(tmp_path: Path) -> None:
                 else httpx.Response(403, json={"message": "profile hidden"})
             )
         )
+        mock.get(url__regex=r"https://assets2\.lxns\.net/maimai/jacket/.*").mock(
+            return_value=httpx.Response(404)
+        )
+        mock.get(url__regex=r"https://www\.diving-fish\.com/covers/.*").mock(
+            return_value=httpx.Response(404)
+        )
 
         async with httpx.AsyncClient() as client:
             service = RecommenderService(settings=settings, http_client=client)
@@ -458,38 +496,48 @@ async def test_end_to_end_all_eight_tools(tmp_path: Path) -> None:
                 assert records_route.call_count == 1
                 assert query_route.call_count == 1
 
-                # 2. get_player_talent_tree WITH radar ImageContent (PNG if CJK font present, else SVG fallback)
+                # 2. get_player_talent_tree WITH poster ImageContent (SVG fallback when no CJK font)
                 talent_res = await server.call_tool(
                     "get_player_talent_tree",
                     {"account": "alice", "render_chart": True},
                 )
-                talent_md = _assert_markdown_only(talent_res)
+                talent_md, talent_struct = _assert_dual_channel(
+                    talent_res,
+                    expect_image=True,
+                    tool_name="get_player_talent_tree",
+                )
                 assert "个人天赋树" in talent_md
-                assert len(talent_res.content) == 2
-                assert isinstance(talent_res.content[1], mt.ImageContent)
-                assert talent_res.content[1].mime_type in ("image/png", "image/svg+xml")
+                assert talent_struct["account_key"] == "diving_fish:alice"
+                assert talent_struct["is_full_records"] is True
+                assert len(talent_struct["dimensions"]) == 7
                 raw_img = base64.b64decode(talent_res.content[1].data)
                 if talent_res.content[1].mime_type == "image/png":
                     assert raw_img.startswith(b"\x89PNG\r\n\x1a\n")
                 else:
-                    assert b"<svg " in raw_img and "7 维能力画像".encode("utf-8") in raw_img
+                    assert b"<svg " in raw_img and "个人天赋树".encode("utf-8") in raw_img
 
                 talent_no_img = await server.call_tool(
                     "get_player_talent_tree",
                     {"account": "alice", "render_chart": False},
                 )
-                _assert_markdown_only(talent_no_img)
-                assert len(talent_no_img.content) == 1
+                _assert_dual_channel(
+                    talent_no_img,
+                    expect_image=False,
+                    tool_name="get_player_talent_tree",
+                )
 
                 # 3. get_peer_b50_reference — L1 fallback before adding peers
-                peer_l1_md = _assert_markdown_only(
+                peer_l1_md, peer_l1_struct = _assert_dual_channel(
                     await server.call_tool(
                         "get_peer_b50_reference",
-                        {"target_rating_bucket": "15000-15500", "pool": "all", "top_n": 5, "account": "alice"},
-                    )
+                        {"target_rating_bucket": "15000-15500", "pool": "all", "top_n": 5, "account": "alice", "output_format": "text"},
+                    ),
+                    expect_image=False,
+                    tool_name="get_peer_b50_reference",
                 )
                 assert "L1_global_fallback" in peer_l1_md
                 assert ":dx:3" in peer_l1_md or ":sd:3" in peer_l1_md
+                assert peer_l1_struct["source_layers_used"] == ["L1_global_fallback"]
 
                 # 4. manage_peer_group: add, refresh, list
                 add_bob_md = _assert_markdown_only(
@@ -513,7 +561,7 @@ async def test_end_to_end_all_eight_tools(tmp_path: Path) -> None:
                 bob_peer = next(p for p in service.store.list_peers() if p.peer_id == "diving_fish:bob")
                 assert bob_peer.last_rating is not None
                 bucket_low = (bob_peer.last_rating // 500) * 500
-                peer_l2_md = _assert_markdown_only(
+                peer_l2_md, peer_l2_struct = _assert_dual_channel(
                     await server.call_tool(
                         "get_peer_b50_reference",
                         {
@@ -521,22 +569,29 @@ async def test_end_to_end_all_eight_tools(tmp_path: Path) -> None:
                             "pool": "all",
                             "top_n": 5,
                             "account": "alice",
+                            "output_format": "text",
                         },
-                    )
+                    ),
+                    expect_image=False,
+                    tool_name="get_peer_b50_reference",
                 )
                 assert "L2_peer_groups" in peer_l2_md
                 assert "10104:dx:3" in peer_l2_md
+                assert "10104:dx:3" in {e["chart_uid"] for e in peer_l2_struct["b15_entries"]}
 
-                # 5. recommend_by_ds_tiers — auto & custom modes (chart_uid in markdown)
-                auto_md = _assert_markdown_only(
+                # 5. recommend_by_ds_tiers — auto & custom modes (chart_uid in markdown + structured)
+                auto_md, auto_struct = _assert_dual_channel(
                     await server.call_tool(
                         "recommend_by_ds_tiers",
-                        {"strategy": "auto", "target_rating": 15000, "aggression": "balanced", "account": "alice"},
-                    )
+                        {"strategy": "auto", "target_rating": 15000, "aggression": "balanced", "account": "alice", "output_format": "text"},
+                    ),
+                    expect_image=False,
+                    tool_name="recommend_by_ds_tiers",
                 )
                 assert "当前 Rating" in auto_md
+                assert auto_struct["goal_rating"] == 15000
 
-                custom_md = _assert_markdown_only(
+                custom_md, custom_struct = _assert_dual_channel(
                     await server.call_tool(
                         "recommend_by_ds_tiers",
                         {
@@ -546,10 +601,19 @@ async def test_end_to_end_all_eight_tools(tmp_path: Path) -> None:
                             "pool": "b15",
                             "per_tier_limit": 3,
                             "account": "alice",
+                            "output_format": "text",
                         },
-                    )
+                    ),
+                    expect_image=False,
+                    tool_name="recommend_by_ds_tiers",
                 )
                 assert "10104:dx:3" in custom_md
+                all_uids = {
+                    r["chart_uid"]
+                    for t in custom_struct["tiers"]
+                    for r in t["recommendations"]
+                }
+                assert "10104:dx:3" in all_uids
 
                 # 6. manage_blacklist — block chart & verify recommender excludes it
                 bl_add_md = _assert_markdown_only(
@@ -559,13 +623,18 @@ async def test_end_to_end_all_eight_tools(tmp_path: Path) -> None:
                     )
                 )
                 assert "10104:dx:3" in bl_add_md
-                blocked_md = _assert_markdown_only(
+                blocked_md, blocked_struct = _assert_dual_channel(
                     await server.call_tool(
                         "recommend_by_ds_tiers",
-                        {"strategy": "custom", "ds_min": 13.6, "ds_max": 13.8, "pool": "b15", "account": "alice"},
-                    )
+                        {"strategy": "custom", "ds_min": 13.6, "ds_max": 13.8, "pool": "b15", "account": "alice", "output_format": "text"},
+                    ),
+                    expect_image=False,
+                    tool_name="recommend_by_ds_tiers",
                 )
                 assert "10104:dx:3" not in blocked_md
+                assert "10104:dx:3" not in {
+                    r["chart_uid"] for t in blocked_struct["tiers"] for r in t["recommendations"]
+                }
 
                 # Also test block_tag / unblock_tag / unblock_chart / list
                 _assert_markdown_only(
@@ -588,25 +657,32 @@ async def test_end_to_end_all_eight_tools(tmp_path: Path) -> None:
                 assert "`0`" in bl_empty_md
 
                 # 7. explain_chart_fit using DXRating alias + string difficulty
-                fit_md = _assert_markdown_only(
+                fit_md, fit_struct = _assert_dual_channel(
                     await server.call_tool(
                         "explain_chart_fit",
-                        {"song_query": "星光滑键", "difficulty": "master", "account": "alice"},
-                    )
+                        {"song_query": "星光滑键", "difficulty": "master", "account": "alice", "output_format": "text"},
+                    ),
+                    expect_image=False,
+                    tool_name="explain_chart_fit",
                 )
                 assert "100:sd:3" in fit_md
                 assert "13.7" in fit_md and "13.45" in fit_md
                 assert "星星" in fit_md and "100.55" in fit_md
                 assert "6 维属性影响" not in fit_md
+                assert fit_struct["chart_uid"] == "100:sd:3"
+                assert fit_struct["ds"] == pytest.approx(13.7)
 
-                fit_unplayed_md = _assert_markdown_only(
+                fit_unplayed_md, fit_unplayed_struct = _assert_dual_channel(
                     await server.call_tool(
                         "explain_chart_fit",
-                        {"song_query": "Newcomer Jump", "difficulty": "mas", "account": "alice"},
-                    )
+                        {"song_query": "Newcomer Jump", "difficulty": "mas", "account": "alice", "output_format": "text"},
+                    ),
+                    expect_image=False,
+                    tool_name="explain_chart_fit",
                 )
                 assert "10104:dx:3" in fit_unplayed_md
                 assert "未游玩" in fit_unplayed_md
+                assert fit_unplayed_struct["current_achievement"] is None
 
                 # 8. manage_playlists: save, update_status, list, delete
                 save_md = _assert_markdown_only(
@@ -873,6 +949,7 @@ async def test_talent_tree_7d_radar_and_empty_slot_notice(tmp_path: Path) -> Non
         diving_fish_import_token="secret-token-alice",
         default_provider="diving_fish",
         network_mode="direct",
+        auto_download_fonts=False,
     )
     alice_records = {
         "username": "alice",
@@ -902,6 +979,12 @@ async def test_talent_tree_7d_radar_and_empty_slot_notice(tmp_path: Path) -> Non
         mock.get("https://www.diving-fish.com/api/maimaidxprober/player/records").mock(
             return_value=httpx.Response(200, json=alice_records)
         )
+        mock.get(url__regex=r"https://assets2\.lxns\.net/maimai/jacket/.*").mock(
+            return_value=httpx.Response(404)
+        )
+        mock.get(url__regex=r"https://www\.diving-fish\.com/covers/.*").mock(
+            return_value=httpx.Response(404)
+        )
 
         server = create_server(settings=settings)
         async with server._lowlevel_server.lifespan(server._lowlevel_server):
@@ -910,19 +993,21 @@ async def test_talent_tree_7d_radar_and_empty_slot_notice(tmp_path: Path) -> Non
                 "get_player_talent_tree",
                 {"account": "alice", "render_chart": True},
             )
-            talent_md = _assert_markdown_only(talent_res)
+            talent_md, talent_struct = _assert_dual_channel(
+                talent_res,
+                expect_image=True,
+                tool_name="get_player_talent_tree",
+            )
             assert "空槽" in talent_md
             assert "高速爆发" in talent_md
             assert "低中速控准" in talent_md
             assert "绝赞密度" in talent_md
-            assert len(talent_res.content) == 2
-            assert isinstance(talent_res.content[1], mt.ImageContent)
-            assert talent_res.content[1].mime_type in ("image/png", "image/svg+xml")
+            assert len(talent_struct["dimensions"]) == 7
             raw_img = base64.b64decode(talent_res.content[1].data)
             if talent_res.content[1].mime_type == "image/png":
                 assert raw_img.startswith(b"\x89PNG\r\n\x1a\n")
             else:
-                assert b"<svg " in raw_img and "7 维能力画像".encode("utf-8") in raw_img
+                assert b"<svg " in raw_img and "个人天赋树".encode("utf-8") in raw_img
 
 
 @pytest.mark.asyncio
@@ -1099,18 +1184,22 @@ async def test_pluggable_score_adapter_and_future_version_bounds(tmp_path: Path)
 
             # Verify server accepts version-safe bounds (ds_max=15.5, target_rating=18000)
             server = create_server(service=service)
-            md_custom = _assert_markdown_only(
+            md_custom, _ = _assert_dual_channel(
                 await server.call_tool(
                     "recommend_by_ds_tiers",
-                    {"strategy": "custom", "ds_min": 14.0, "ds_max": 15.5, "account": "hero"},
-                )
+                    {"strategy": "custom", "ds_min": 14.0, "ds_max": 15.5, "account": "hero", "output_format": "text"},
+                ),
+                expect_image=False,
+                tool_name="recommend_by_ds_tiers",
             )
             assert "14.0" in md_custom or "当前 Rating" in md_custom
-            md_auto = _assert_markdown_only(
+            md_auto, _ = _assert_dual_channel(
                 await server.call_tool(
                     "recommend_by_ds_tiers",
-                    {"strategy": "auto", "target_rating": 18000, "account": "hero"},
-                )
+                    {"strategy": "auto", "target_rating": 18000, "account": "hero", "output_format": "text"},
+                ),
+                expect_image=False,
+                tool_name="recommend_by_ds_tiers",
             )
             assert "当前 Rating" in md_auto
         finally:
@@ -1127,26 +1216,29 @@ async def test_talent_tree_tool_offloads_radar_and_forwards_font_path(
 
     import maimai_recommender_mcp.service as service_mod
     from maimai_recommender_mcp.schema import CanonicalChart, CanonicalScore, ChartNotes, PlayerSnapshot
+    from maimai_recommender_mcp.viz.renderer import RenderResult
 
-    calls: list[dict[str, Any]] = []
+    calls: list[Any] = []
     real_to_thread = asyncio.to_thread
 
     async def spy_to_thread(func: Any, /, *args: Any, **kwargs: Any) -> Any:
-        calls.append({"func": func, "kwargs": kwargs})
+        calls.append(func)
         return await real_to_thread(func, *args, **kwargs)
 
-    def stub_render(report: Any, *, font_path: str | None = None) -> tuple[bytes, str]:
-        return b"<svg></svg>", "image/svg+xml"
+    def stub_rasterize(self_or_svg: Any, *args: Any, **kwargs: Any) -> RenderResult:
+        return RenderResult(data=b"<svg></svg>", mime_type="image/svg+xml", width=1440, height=920)
 
     monkeypatch.setattr(service_mod.asyncio, "to_thread", spy_to_thread)
-    monkeypatch.setattr(service_mod, "render_talent_radar", stub_render)
 
     settings = Settings(
         data_dir=tmp_path / "radar_offload",
         diving_fish_username="alice",
         radar_font_path="/tmp/custom-cjk.ttf",
+        auto_download_fonts=False,
     )
     service = RecommenderService(settings=settings)
+    assert service.font_manager.radar_font_path == "/tmp/custom-cjk.ttf"
+    monkeypatch.setattr(service.rasterizer, "rasterize_sync", stub_rasterize)
     try:
         service.store.upsert_charts(
             [
@@ -1191,12 +1283,16 @@ async def test_talent_tree_tool_offloads_radar_and_forwards_font_path(
             )
         )
 
+        # Avoid network cover fetch in this unit test by returning empty URIs.
+        async def _no_covers(charts: Any) -> dict[str, str]:
+            return {}
+
+        monkeypatch.setattr(service, "_prefetch_cover_uris", _no_covers)
+
         server = create_server(service=service)
         res = await server.call_tool("get_player_talent_tree", {"account": "alice", "render_chart": True})
         assert not res.is_error
-        assert len(calls) == 1
-        assert calls[0]["func"] is stub_render
-        assert calls[0]["kwargs"]["font_path"] == "/tmp/custom-cjk.ttf"
+        assert stub_rasterize in calls
         assert isinstance(res.content[1], mt.ImageContent)
         assert res.content[1].mime_type == "image/svg+xml"
     finally:
@@ -1324,9 +1420,9 @@ def test_sanitize_error_message_and_extended_domain_errors() -> None:
     ("tool_name", "method_name", "args"),
     [
         ("get_player_talent_tree", "get_player_talent_tree_async", {}),
-        ("get_peer_b50_reference", "get_peer_b50_reference", {}),
-        ("recommend_by_ds_tiers", "recommend_by_ds_tiers", {}),
-        ("explain_chart_fit", "explain_chart_fit", {"song_query": "test"}),
+        ("get_peer_b50_reference", "get_peer_b50_reference_async", {}),
+        ("recommend_by_ds_tiers", "recommend_by_ds_tiers_async", {}),
+        ("explain_chart_fit", "explain_chart_fit_async", {"song_query": "test"}),
         ("sync_player_data", "sync_player_data", {}),
         ("manage_peer_group", "manage_peer_group", {"action": "list"}),
         ("manage_blacklist", "manage_blacklist", {"action": "list"}),
@@ -1349,7 +1445,7 @@ async def test_all_tools_surface_sanitized_unexpected_errors(
         def _boom_sync(*a: Any, **kw: Any) -> Any:
             raise RuntimeError("boom with http://user:secret@127.0.0.1:7890")
 
-        is_async = method_name in ("get_player_talent_tree_async", "sync_player_data", "manage_peer_group")
+        is_async = method_name.endswith("_async") or method_name in ("sync_player_data", "manage_peer_group")
         monkeypatch.setattr(service, method_name, _boom_async if is_async else _boom_sync)
 
         server = create_server(service=service)
@@ -1450,3 +1546,163 @@ async def test_tool_error_and_mcp_error_pass_through_unchanged(
             await server.call_tool("manage_blacklist", {"action": "list"})
     finally:
         await service.aclose()
+
+
+@pytest.mark.asyncio
+async def test_core_tools_output_formats_structured_content_hierarchy_and_save(
+    tmp_path: Path,
+) -> None:
+    output_dir = tmp_path / "saved_posters"
+    settings = Settings(
+        data_dir=tmp_path / "batch_c",
+        diving_fish_username="alice",
+        default_provider="diving_fish",
+        output_dir=output_dir,
+        auto_download_fonts=False,
+        network_mode="direct",
+    )
+    b50_payload = _mock_player_b50(
+        "alice",
+        sd=[
+            {"song_id": 100, "title": "Starlight Slide", "type": "SD", "level_index": 3, "achievements": 100.55, "ds": 13.7},
+            {"song_id": 101, "title": "Tap Fury", "type": "SD", "level_index": 3, "achievements": 99.60, "ds": 13.6},
+            {"song_id": 102, "title": "Endurance Stream", "type": "SD", "level_index": 3, "achievements": 98.20, "ds": 13.7},
+        ],
+        dx=[
+            {"song_id": 10103, "title": "DX Breeze", "type": "DX", "level_index": 3, "achievements": 100.32, "ds": 13.8},
+            {"song_id": 10105, "title": "Patch Me Up", "type": "DX", "level_index": 3, "achievements": 99.85, "ds": 13.7},
+        ],
+    )
+
+    with respx.mock(assert_all_mocked=True, assert_all_called=False) as mock:
+        mock.get("https://www.diving-fish.com/api/maimaidxprober/music_data").mock(
+            return_value=httpx.Response(200, json=_build_fixture_songs(), headers={"ETag": '"v1"'})
+        )
+        mock.get("https://www.diving-fish.com/api/maimaidxprober/chart_stats").mock(
+            return_value=httpx.Response(200, json=_build_fixture_stats(), headers={"ETag": '"s1"'})
+        )
+        mock.get("https://miruku.dxrating.net/api/v1/dxdata").mock(
+            return_value=httpx.Response(200, json=_build_fixture_dxdata(), headers={"ETag": '"d1"'})
+        )
+        mock.get("https://maimai.lxns.net/api/v0/maimai/alias/list").mock(
+            return_value=httpx.Response(200, json={"aliases": []})
+        )
+        mock.post("https://www.diving-fish.com/api/maimaidxprober/query/player").mock(
+            return_value=httpx.Response(200, json=b50_payload)
+        )
+        mock.get(url__regex=r"https://assets2\.lxns\.net/maimai/jacket/.*").mock(
+            return_value=httpx.Response(404)
+        )
+        mock.get(url__regex=r"https://www\.diving-fish\.com/covers/.*").mock(
+            return_value=httpx.Response(404)
+        )
+
+        server = create_server(settings=settings)
+        async with server._lowlevel_server.lifespan(server._lowlevel_server):
+            await server.call_tool("sync_player_data", {"force_refresh_catalog": True})
+
+            # F-07: B50-only notice hoisted to very top (before Rating), no duplicate bottom note.
+            t_both_md, t_both_struct = _assert_dual_channel(
+                await server.call_tool("get_player_talent_tree", {"account": "alice"}),
+                expect_image=True,
+                tool_name="get_player_talent_tree",
+            )
+            assert t_both_struct["is_full_records"] is False
+            assert t_both_struct["output_format"] == "both"
+            assert t_both_md.index("仅基于公开 B50") < t_both_md.index("**Rating：")
+            assert "当前为 B50-only 模式" not in t_both_md
+            assert "| 维度 |" in t_both_md
+
+            t_img_md, t_img_struct = _assert_dual_channel(
+                await server.call_tool(
+                    "get_player_talent_tree",
+                    {"account": "alice", "output_format": "image", "save_to_file": True},
+                ),
+                expect_image=True,
+                tool_name="get_player_talent_tree",
+            )
+            assert t_img_struct["output_format"] == "image"
+            assert "仅基于公开 B50" in t_img_md
+            assert "| 维度 |" not in t_img_md  # image mode eliminates redundant 7-row table
+            saved_talent = Path(t_img_struct["saved_image_path"])
+            assert saved_talent.parent == output_dir.resolve()
+            assert saved_talent.is_file()
+
+            t_txt_md, t_txt_struct = _assert_dual_channel(
+                await server.call_tool(
+                    "get_player_talent_tree",
+                    {"account": "alice", "output_format": "text"},
+                ),
+                expect_image=False,
+                tool_name="get_player_talent_tree",
+            )
+            assert t_txt_struct["output_format"] == "text"
+            assert "| 维度 |" in t_txt_md
+            assert t_txt_md.index("仅基于公开 B50") < t_txt_md.index("**Rating：")
+
+            # Remaining 3 core tools in both, image (+save), and text modes.
+            for tool_name, base_args in (
+                ("recommend_by_ds_tiers", {"strategy": "custom", "ds_min": 13.6, "ds_max": 13.8, "pool": "all", "account": "alice"}),
+                ("get_peer_b50_reference", {"target_rating_bucket": "14000-14500", "pool": "all", "top_n": 5, "account": "alice"}),
+                ("explain_chart_fit", {"song_query": "Newcomer Jump", "difficulty": "master", "account": "alice"}),
+            ):
+                _both_md, both_struct = _assert_dual_channel(
+                    await server.call_tool(tool_name, {**base_args, "output_format": "both"}),
+                    expect_image=True,
+                    tool_name=tool_name,
+                )
+                assert both_struct["saved_image_path"] is None
+
+                img_md, img_struct = _assert_dual_channel(
+                    await server.call_tool(tool_name, {**base_args, "output_format": "image", "save_to_file": True}),
+                    expect_image=True,
+                    tool_name=tool_name,
+                )
+                assert len(img_md.splitlines()) <= 5
+                saved_path = Path(img_struct["saved_image_path"])
+                assert saved_path.parent == output_dir.resolve()
+                assert saved_path.is_file()
+
+                _txt_md, txt_struct = _assert_dual_channel(
+                    await server.call_tool(tool_name, {**base_args, "output_format": "text"}),
+                    expect_image=False,
+                    tool_name=tool_name,
+                )
+                assert txt_struct["output_format"] == "text"
+
+            # Verify structuredContent carries chart_uid directly over streamable-http JSON-RPC.
+            app = create_http_app(server, settings=settings)
+            headers = {
+                "Accept": "application/json, text/event-stream",
+                "Content-Type": "application/json",
+            }
+            init_payload = {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": {"name": "pytest", "version": "1.0"},
+                },
+            }
+            call_payload = {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "explain_chart_fit",
+                    "arguments": {"song_query": "Newcomer Jump", "difficulty": "master", "output_format": "both"},
+                },
+            }
+            with TestClient(app, base_url="http://127.0.0.1:8765") as client:
+                r_init = client.post("/mcp", json=init_payload, headers=headers)
+                assert r_init.status_code == 200
+                call_headers = dict(headers)
+                if r_init.headers.get("mcp-session-id"):
+                    call_headers["mcp-session-id"] = r_init.headers["mcp-session-id"]
+                r_call = client.post("/mcp", json=call_payload, headers=call_headers)
+                assert r_call.status_code == 200
+                assert "structuredContent" in r_call.text
+                assert "10104:dx:3" in r_call.text
+                assert '"type":"image"' in r_call.text or '"type": "image"' in r_call.text

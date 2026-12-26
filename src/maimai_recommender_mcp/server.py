@@ -35,6 +35,7 @@ from maimai_recommender_mcp.config import Settings, get_settings
 from maimai_recommender_mcp.data.rating import MAX_DS, MAX_TARGET_RATING
 from maimai_recommender_mcp.net.router import SmartHttpRouter, sanitize_error_message
 from maimai_recommender_mcp.service import RecommenderService
+from maimai_recommender_mcp.viz.renderer import RenderResult
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +48,8 @@ SERVER_INSTRUCTIONS = (
     "maimai DX recommendation & analytics extension MCP server. "
     "Use `sync_player_data` first when local catalog or player scores are missing. "
     "Official `ds` is strictly used for real Rating math; `personal_diff` is strictly for ranking. "
+    "The 4 core analytics tools return standard MCP `structuredContent` alongside optional visual poster "
+    "images (`output_format`: 'both' | 'image' | 'text', default 'both'). "
     "Chart entries include `chart_uid` (e.g. `11877:dx:3`) which can be passed directly to "
     "`manage_blacklist` and `manage_playlists`."
 )
@@ -175,6 +178,24 @@ def _handle_tool_error(tool_name: str, exc: Exception) -> ToolError:
     logger.exception("Unhandled error in tool %s", tool_name)
     detail = _sanitize_error_message(str(exc))
     return ToolError(f"工具执行失败 ({type(exc).__name__}): {detail}")
+
+
+def _build_call_tool_result(
+    text: str,
+    structured: dict[str, Any],
+    render_result: RenderResult | None,
+) -> mt.CallToolResult:
+    """Build a standard MCP `CallToolResult` carrying both content blocks and `structuredContent`."""
+    content: list[mt.ContentBlock] = [mt.TextContent(type="text", text=text)]
+    if render_result is not None:
+        content.append(
+            mt.ImageContent(
+                type="image",
+                data=base64.b64encode(render_result.data).decode("ascii"),
+                mime_type=render_result.mime_type,
+            )
+        )
+    return mt.CallToolResult(content=content, structured_content=structured)
 
 
 @dataclass
@@ -325,7 +346,8 @@ def create_server(
         description=(
             "Analyze the player's latest offline scores into a 7-axis universal talent tree, "
             "B35/B15 floor diagnostics, DXRating community tag biases, personal_diff offsets, "
-            "and (by default) an attached circular radar chart image (PNG/SVG)."
+            "top 3 representative charts, compact `structuredContent`, and an optional `circle`-theme "
+            "poster image (`output_format`: 'both' | 'image' | 'text')."
         ),
         annotations=_READ_ONLY_LOCAL,
         structured_output=False,
@@ -340,35 +362,41 @@ def create_server(
                 )
             ),
         ] = None,
-        render_chart: Annotated[
-            bool,
+        output_format: Annotated[
+            Literal["image", "text", "both"] | None,
             Field(
-                description="Whether to attach the rendered circular 7-axis talent radar image (PNG/SVG)."
+                description=(
+                    "Output mode: 'both' (poster image + markdown), 'image' (poster + concise summary), "
+                    "or 'text' (markdown only). Omit to use DEFAULT_OUTPUT_FORMAT (default 'both')."
+                )
             ),
-        ] = True,
-    ) -> list[mt.TextContent | mt.ImageContent]:
+        ] = None,
+        render_chart: Annotated[
+            bool | None,
+            Field(
+                description=(
+                    "Legacy toggle kept for backward compatibility: setting false with no output_format "
+                    "selects 'text' mode."
+                )
+            ),
+        ] = None,
+        save_to_file: Annotated[
+            bool,
+            Field(description="When true and rendering an image, save the poster file to OUTPUT_DIR (or DATA_DIR/renders)."),
+        ] = False,
+    ) -> mt.CallToolResult:
         try:
-            text, _report, image_payload = await _svc().get_player_talent_tree_async(
+            text, structured, render_result = await _svc().get_player_talent_tree_async(
                 account=account,
+                output_format=output_format,
                 render_chart=render_chart,
+                save_to_file=save_to_file,
             )
         except (ToolError, MCPError):
             raise
         except Exception as exc:
             raise _handle_tool_error("get_player_talent_tree", exc) from exc
-        content: list[mt.TextContent | mt.ImageContent] = [
-            mt.TextContent(type="text", text=text),
-        ]
-        if image_payload is not None:
-            img_bytes, mime_type = image_payload
-            content.append(
-                mt.ImageContent(
-                    type="image",
-                    data=base64.b64encode(img_bytes).decode("ascii"),
-                    mime_type=mime_type,
-                )
-            )
-        return content
+        return _build_call_tool_result(text, structured, render_result)
 
     @server.tool(
         name="get_peer_b50_reference",
@@ -376,7 +404,8 @@ def create_server(
             "Generate an independent high-frequency B35 + B15 reference list for a target "
             "500-rating bucket (fusing L2 public peer groups and L3 static snapshots, with "
             "zero-config L1 global popular fallback), annotated against the player's snapshot. "
-            "Each entry includes `chart_uid` for follow-up blacklist/playlist actions."
+            "Returns compact `structuredContent` (including `chart_uid`) and an optional dual-grid "
+            "`circle`-theme poster image."
         ),
         annotations=_READ_ONLY_LOCAL,
         structured_output=False,
@@ -408,19 +437,34 @@ def create_server(
                 )
             ),
         ] = None,
-    ) -> str:
+        output_format: Annotated[
+            Literal["image", "text", "both"] | None,
+            Field(
+                description=(
+                    "Output mode: 'both' (poster image + markdown), 'image' (poster + concise summary), "
+                    "or 'text' (markdown only). Omit to use DEFAULT_OUTPUT_FORMAT (default 'both')."
+                )
+            ),
+        ] = None,
+        save_to_file: Annotated[
+            bool,
+            Field(description="When true and rendering an image, save the poster file to OUTPUT_DIR (or DATA_DIR/renders)."),
+        ] = False,
+    ) -> mt.CallToolResult:
         try:
-            text, _report = _svc().get_peer_b50_reference(
+            text, structured, render_result = await _svc().get_peer_b50_reference_async(
                 target_rating_bucket=target_rating_bucket,
                 pool=pool,
                 top_n=top_n,
                 account=account,
+                output_format=output_format,
+                save_to_file=save_to_file,
             )
         except (ToolError, MCPError):
             raise
         except Exception as exc:
             raise _handle_tool_error("get_peer_b50_reference", exc) from exc
-        return text
+        return _build_call_tool_result(text, structured, render_result)
 
     @server.tool(
         name="recommend_by_ds_tiers",
@@ -428,7 +472,8 @@ def create_server(
             "Recommend push charts grouped into independent 0.1 official `ds` tiers using a "
             "two-stage pipeline (eligibility filter -> L1 high-rank recall -> personal_diff rerank). "
             "Supports `auto` humanized step-ladder planning from a target rating and `custom` ds bounds. "
-            "Each entry includes `chart_uid` for follow-up blacklist/playlist actions."
+            "Returns compact `structuredContent` (including `chart_uid`) and an optional `circle`-theme "
+            "tiered poster image."
         ),
         annotations=_READ_ONLY_LOCAL,
         structured_output=False,
@@ -515,9 +560,26 @@ def create_server(
                 )
             ),
         ] = None,
-    ) -> str:
+        output_format: Annotated[
+            Literal["image", "text", "both"] | None,
+            Field(
+                description=(
+                    "Output mode: 'both' (poster image + markdown), 'image' (poster + concise summary), "
+                    "or 'text' (markdown only). Omit to use DEFAULT_OUTPUT_FORMAT (default 'both')."
+                )
+            ),
+        ] = None,
+        max_tiers: Annotated[
+            int,
+            Field(description="Maximum number of 0.1 `ds` tiers drawn on the visual poster image.", ge=1, le=10),
+        ] = 5,
+        save_to_file: Annotated[
+            bool,
+            Field(description="When true and rendering an image, save the poster file to OUTPUT_DIR (or DATA_DIR/renders)."),
+        ] = False,
+    ) -> mt.CallToolResult:
         try:
-            text, _report = _svc().recommend_by_ds_tiers(
+            text, structured, render_result = await _svc().recommend_by_ds_tiers_async(
                 strategy=strategy,
                 target_rating=target_rating,
                 aggression=aggression,
@@ -531,19 +593,23 @@ def create_server(
                 include_tags=include_tags,
                 exclude_tags=exclude_tags,
                 account=account,
+                output_format=output_format,
+                max_tiers=max_tiers,
+                save_to_file=save_to_file,
             )
         except (ToolError, MCPError):
             raise
         except Exception as exc:
             raise _handle_tool_error("recommend_by_ds_tiers", exc) from exc
-        return text
+        return _build_call_tool_result(text, structured, render_result)
 
     @server.tool(
         name="explain_chart_fit",
         description=(
             "Inspect a single chart's official `ds`, community `fit_diff`, personal `personal_diff`, "
             "personal dividend, matched 7-axis/tag impacts, and exact official SS+/SSS/SSS+ net gains. "
-            "Includes `chart_uid` in the heading for follow-up blacklist/playlist actions."
+            "Returns compact `structuredContent` (including `chart_uid`) and an optional shareable "
+            "`circle`-theme chart-fit card image."
         ),
         annotations=_READ_ONLY_LOCAL,
         structured_output=False,
@@ -571,18 +637,33 @@ def create_server(
                 )
             ),
         ] = None,
-    ) -> str:
+        output_format: Annotated[
+            Literal["image", "text", "both"] | None,
+            Field(
+                description=(
+                    "Output mode: 'both' (poster image + markdown), 'image' (poster + concise summary), "
+                    "or 'text' (markdown only). Omit to use DEFAULT_OUTPUT_FORMAT (default 'both')."
+                )
+            ),
+        ] = None,
+        save_to_file: Annotated[
+            bool,
+            Field(description="When true and rendering an image, save the poster file to OUTPUT_DIR (or DATA_DIR/renders)."),
+        ] = False,
+    ) -> mt.CallToolResult:
         try:
-            text, _report = _svc().explain_chart_fit(
+            text, structured, render_result = await _svc().explain_chart_fit_async(
                 song_query=song_query,
                 difficulty=difficulty,
                 account=account,
+                output_format=output_format,
+                save_to_file=save_to_file,
             )
         except (ToolError, MCPError):
             raise
         except Exception as exc:
             raise _handle_tool_error("explain_chart_fit", exc) from exc
-        return text
+        return _build_call_tool_result(text, structured, render_result)
 
     @server.tool(
         name="sync_player_data",

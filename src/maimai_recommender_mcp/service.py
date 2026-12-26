@@ -6,6 +6,7 @@ import asyncio
 import uuid
 from collections.abc import Sequence
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Literal
 
 import httpx
@@ -39,7 +40,22 @@ from maimai_recommender_mcp.schema import (
     TierRecommendationReport,
     UserPrefs,
 )
+from maimai_recommender_mcp.viz.assets import CoverCache, FontManager, load_cover_data_uris
+from maimai_recommender_mcp.viz.cards import (
+    build_chart_fit_card_svg,
+    build_peer_b50_card_svg,
+    build_talent_card_svg,
+    build_tier_card_svg,
+)
 from maimai_recommender_mcp.viz.radar import render_talent_radar
+from maimai_recommender_mcp.viz.renderer import RenderResult, SvgRasterizer
+
+OutputFormat = Literal["image", "text", "both"]
+
+_B50_ONLY_TOP_NOTICE = (
+    "> ⚠️ 当前仅基于公开 B50（50 首最佳成绩）分析，以优势牵引为主；"
+    "完整短板诊断与 B50 外补分需同步全量成绩。"
+)
 
 _DIFFICULTY_ALIASES: dict[str, int] = {
     "0": 0,
@@ -96,19 +112,79 @@ def parse_difficulty(difficulty: str | int | None) -> int | None:
     )
 
 
-def _format_talent_tree_markdown(report: TalentTreeReport) -> str:
-    lines: list[str] = [
-        f"### 个人天赋树 · `{report.account_key}`",
-        (
-            f"**Rating：{report.total_rating}**"
-            f"（B35 `{report.b35_rating}` / 地板 `{report.b35_floor}` / 中位 `{report.b35_median:.1f}`"
-            f" ｜ B15 `{report.b15_rating}` / 地板 `{report.b15_floor}` / 中位 `{report.b15_median:.1f}`）"
-        ),
-        (
-            f"样本数：`{report.sample_scores_count}` ｜ 前 15 均定数：`{report.top15_avg_ds:.2f}`"
-            + (f" ｜ 平均拟合定数：`{report.avg_fit_diff:.2f}`" if report.avg_fit_diff is not None else "")
-        ),
+def _is_b50_only_note(note: str) -> bool:
+    return "B50-only" in note or "仅基于公开 B50" in note or "最佳 50 首样本" in note
+
+
+def _append_saved_path(text: str, saved_path: Path | None) -> str:
+    if saved_path is None:
+        return text
+    return f"{text}\n- **已保存图片**：`{saved_path}`"
+
+
+def _select_representative_charts(
+    snapshot: PlayerSnapshot,
+    charts_by_uid: dict[str, CanonicalChart],
+    *,
+    limit: int = 3,
+) -> tuple[list[CanonicalChart], list[dict[str, Any]]]:
+    """Select top B50 charts sorted by official Rating & achievement for the talent poster."""
+    b35_set = set(snapshot.b35_uids)
+    b15_set = set(snapshot.b15_uids)
+    b50_scores = [
+        s
+        for s in snapshot.scores
+        if (s.in_b50 or s.chart_uid in b35_set or s.chart_uid in b15_set)
+        and s.chart_uid in charts_by_uid
     ]
+    if not b50_scores:
+        b50_scores = [s for s in snapshot.scores if s.chart_uid in charts_by_uid]
+    b50_scores.sort(key=lambda s: (s.official_rating, s.achievement, s.chart_uid), reverse=True)
+
+    selected_charts: list[CanonicalChart] = []
+    rep_items: list[dict[str, Any]] = []
+    for score in b50_scores[:limit]:
+        chart = charts_by_uid[score.chart_uid]
+        is_b15 = bool(score.is_b15 or score.chart_uid in b15_set or chart.is_new)
+        selected_charts.append(chart)
+        rep_items.append(
+            {
+                "chart_uid": chart.chart_uid,
+                "title": chart.title,
+                "chart_type": chart.chart_type,
+                "level_index": chart.level_index,
+                "ds": chart.ds,
+                "fit_diff": chart.fit_diff,
+                "is_new": is_b15,
+                "pool": "b15" if is_b15 else "b35",
+                "achievement": score.achievement,
+                "rating": score.official_rating,
+            }
+        )
+    return selected_charts, rep_items
+
+
+def _format_talent_tree_markdown(
+    report: TalentTreeReport,
+    *,
+    is_full_records: bool = True,
+) -> str:
+    lines: list[str] = [f"### 个人天赋树 · `{report.account_key}`"]
+    if not is_full_records:
+        lines.append(_B50_ONLY_TOP_NOTICE)
+    lines.extend(
+        [
+            (
+                f"**Rating：{report.total_rating}**"
+                f"（B35 `{report.b35_rating}` / 地板 `{report.b35_floor}` / 中位 `{report.b35_median:.1f}`"
+                f" ｜ B15 `{report.b15_rating}` / 地板 `{report.b15_floor}` / 中位 `{report.b15_median:.1f}`）"
+            ),
+            (
+                f"样本数：`{report.sample_scores_count}` ｜ 前 15 均定数：`{report.top15_avg_ds:.2f}`"
+                + (f" ｜ 平均拟合定数：`{report.avg_fit_diff:.2f}`" if report.avg_fit_diff is not None else "")
+            ),
+        ]
+    )
     if report.slot_fill_notice:
         lines.append(f"> {report.slot_fill_notice}")
     if report.dimensions:
@@ -131,8 +207,298 @@ def _format_talent_tree_markdown(report: TalentTreeReport) -> str:
         tag_parts = [f"`{tag}` `{-bias:+.2f}`" for tag, bias in sorted_tags]
         lines.append(f"- **高阶社区 Tag 偏移**：{' ｜ '.join(tag_parts)}")
     for note in report.notes:
+        if not is_full_records and _is_b50_only_note(note):
+            continue
         lines.append(f"> {note}")
     return "\n".join(lines)
+
+
+def _format_talent_tree_summary(
+    report: TalentTreeReport,
+    *,
+    is_full_records: bool,
+    saved_path: Path | None = None,
+) -> str:
+    lines: list[str] = [f"### 个人天赋树 · `{report.account_key}`"]
+    if not is_full_records:
+        lines.append(_B50_ONLY_TOP_NOTICE)
+    empty_total = report.b35_empty_slots + report.b15_empty_slots
+    slot_seg = (
+        f" ｜ 空槽 `{empty_total}`（B35 `{report.b35_empty_slots}` / B15 `{report.b15_empty_slots}`）"
+        if empty_total > 0
+        else ""
+    )
+    lines.append(
+        f"Rating **`{report.total_rating}`** ｜ B35 地板 `{report.b35_floor}` / B15 地板 `{report.b15_floor}`{slot_seg}"
+    )
+    strong_txt = "、".join(report.strengths[:3]) if report.strengths else "暂无突出强项"
+    weak_txt = "、".join(report.weaknesses[:3]) if report.weaknesses else "暂无明显短板"
+    lines.append(f"强项：{strong_txt} ｜ 短板：{weak_txt}")
+    return _append_saved_path("\n".join(lines), saved_path)
+
+
+def _format_tier_summary(
+    report: TierRecommendationReport,
+    *,
+    max_tiers: int,
+    saved_path: Path | None = None,
+) -> str:
+    eff_pool = (report.effective_pool or report.pool).upper()
+    goal_seg = f" → 目标 `{report.goal_rating}`" if report.goal_rating else ""
+    lines: list[str] = [
+        f"### 定数分档推歌 · `{report.account_key}`（`{report.ds_min:.1f}–{report.ds_max:.1f}` / `{eff_pool}`{goal_seg}）",
+        (
+            f"当前 Rating **`{report.current_rating}`** ｜ B35 地板 `{report.b35_floor}` / B15 地板 `{report.b15_floor}`"
+            f" ｜ 推荐 **`{report.total_recommendations}`** 首（展示前 `{min(len(report.tiers), max_tiers)}` 档）"
+        ),
+    ]
+    top_picks: list[str] = []
+    for tier in report.tiers[:max_tiers]:
+        for rec in tier.recommendations:
+            top_picks.append(f"{rec.title} (`{rec.chart_uid}`)")
+            if len(top_picks) >= 3:
+                break
+        if len(top_picks) >= 3:
+            break
+    if top_picks:
+        lines.append(f"精选：{'、'.join(top_picks)}")
+    return _append_saved_path("\n".join(lines), saved_path)
+
+
+def _format_peer_b50_summary(
+    report: PeerB50Report,
+    *,
+    saved_path: Path | None = None,
+) -> str:
+    layers = ", ".join(report.source_layers_used) or "none"
+    b35_done = sum(1 for e in report.b35_entries if e.user_status == "in_b50")
+    b15_done = sum(1 for e in report.b15_entries if e.user_status == "in_b50")
+    lines: list[str] = [
+        f"### 同分段高频 B50 参考 · `{report.target_bucket}`",
+        (
+            f"账号：`{report.account_key}` ｜ 数据层：`{layers}`"
+            f" ｜ B35 已入 `{b35_done}/{len(report.b35_entries)}` · B15 已入 `{b15_done}/{len(report.b15_entries)}`"
+        ),
+    ]
+    return _append_saved_path("\n".join(lines), saved_path)
+
+
+def _format_chart_fit_summary(
+    report: ChartFitReport,
+    *,
+    saved_path: Path | None = None,
+) -> str:
+    chart = report.chart
+    diff_name = DIFFICULTY_NAMES.get(chart.level_index, str(chart.level_index))
+    fit_str = f"{report.fit_diff:.2f}" if report.fit_diff is not None else "-"
+    gain_seg = ""
+    if report.target_gains:
+        best = max(report.target_gains, key=lambda g: g.gain)
+        if best.gain > 0:
+            gain_seg = f" ｜ 最高净涨 `{best.label} +{best.gain}`"
+    lines: list[str] = [
+        f"### 单曲深度体检 · {chart.title} [{diff_name} {chart.chart_type.upper()}] `{chart.chart_uid}`",
+        f"公式：`ds {report.ds:.1f}` / 拟合 `{fit_str}` / 体感 **`{report.personal_diff:.2f}`**{gain_seg}",
+        f"结论：{report.verdict}",
+    ]
+    return _append_saved_path("\n".join(lines), saved_path)
+
+
+def _build_talent_structured(
+    report: TalentTreeReport,
+    snapshot: PlayerSnapshot,
+    representative_items: Sequence[dict[str, Any]],
+    *,
+    output_format: OutputFormat,
+    saved_path: Path | None = None,
+) -> dict[str, Any]:
+    return {
+        "tool": "get_player_talent_tree",
+        "account_key": report.account_key,
+        "display_name": snapshot.display_name,
+        "is_full_records": snapshot.is_full_records,
+        "output_format": output_format,
+        "total_rating": report.total_rating,
+        "b35_rating": report.b35_rating,
+        "b15_rating": report.b15_rating,
+        "b35_floor": report.b35_floor,
+        "b15_floor": report.b15_floor,
+        "b35_median": report.b35_median,
+        "b15_median": report.b15_median,
+        "b35_count": report.b35_count,
+        "b15_count": report.b15_count,
+        "b35_empty_slots": report.b35_empty_slots,
+        "b15_empty_slots": report.b15_empty_slots,
+        "sample_scores_count": report.sample_scores_count,
+        "top15_avg_ds": report.top15_avg_ds,
+        "avg_fit_diff": report.avg_fit_diff,
+        "dimensions": [
+            {
+                "key": d.key,
+                "label": d.label,
+                "score": round(d.score, 2),
+                "bias": round(d.bias, 4),
+                "offset": round(-d.bias, 4),
+                "sample_count": d.sample_count,
+                "confidence": round(d.confidence, 4),
+            }
+            for d in report.dimensions
+        ],
+        "strengths": list(report.strengths),
+        "weaknesses": list(report.weaknesses),
+        "tag_biases": {k: round(v, 4) for k, v in report.tag_biases.items()},
+        "representative_charts": list(representative_items),
+        "slot_fill_notice": report.slot_fill_notice,
+        "saved_image_path": str(saved_path) if saved_path is not None else None,
+    }
+
+
+def _build_tier_structured(
+    report: TierRecommendationReport,
+    *,
+    output_format: OutputFormat,
+    saved_path: Path | None = None,
+) -> dict[str, Any]:
+    return {
+        "tool": "recommend_by_ds_tiers",
+        "account_key": report.account_key,
+        "output_format": output_format,
+        "strategy": report.strategy,
+        "current_rating": report.current_rating,
+        "goal_rating": report.goal_rating,
+        "stage_target_rating": report.stage_target_rating,
+        "aggression": report.aggression,
+        "ds_min": report.ds_min,
+        "ds_max": report.ds_max,
+        "pool": report.pool,
+        "effective_pool": report.effective_pool or report.pool,
+        "focus": report.focus,
+        "b35_floor": report.b35_floor,
+        "b15_floor": report.b15_floor,
+        "b35_count": report.b35_count,
+        "b15_count": report.b15_count,
+        "b35_empty_slots": report.b35_empty_slots,
+        "b15_empty_slots": report.b15_empty_slots,
+        "total_recommendations": report.total_recommendations,
+        "slot_fill_notice": report.slot_fill_notice,
+        "stage_notice": report.stage_notice,
+        "tiers": [
+            {
+                "ds": t.ds,
+                "role": t.role,
+                "role_label": t.role_label,
+                "candidate_pool_size": t.candidate_pool_size,
+                "recommendations": [
+                    {
+                        "chart_uid": r.chart_uid,
+                        "title": r.title,
+                        "chart_type": r.chart_type,
+                        "level_index": r.level_index,
+                        "pool": r.pool,
+                        "ds": r.ds,
+                        "fit_diff": r.fit_diff,
+                        "personal_diff": r.personal_diff,
+                        "inflate_bonus": r.inflate_bonus,
+                        "personal_bias": r.personal_bias,
+                        "personal_dividend": r.personal_dividend,
+                        "current_achievement": r.current_achievement,
+                        "current_rating": r.current_rating,
+                        "is_new": r.is_new,
+                        "is_patch": r.is_patch,
+                        "sss_rate": r.sss_rate,
+                        "sssp_rate": r.sssp_rate,
+                        "cnt": r.cnt,
+                        "tags": list(r.tags),
+                        "matched_strengths": list(r.matched_strengths),
+                        "matched_weaknesses": list(r.matched_weaknesses),
+                        "peer_freq": r.peer_freq,
+                        "target_gains": [g.model_dump(mode="json") for g in r.target_gains],
+                    }
+                    for r in t.recommendations
+                ],
+            }
+            for t in report.tiers
+        ],
+        "saved_image_path": str(saved_path) if saved_path is not None else None,
+    }
+
+
+def _build_peer_b50_structured(
+    report: PeerB50Report,
+    *,
+    output_format: OutputFormat,
+    saved_path: Path | None = None,
+) -> dict[str, Any]:
+    def _dump_entry(e: Any) -> dict[str, Any]:
+        return {
+            "chart_uid": e.chart_uid,
+            "title": e.title,
+            "chart_type": e.chart_type,
+            "level_index": e.level_index,
+            "pool": e.pool,
+            "ds": e.ds,
+            "fit_diff": e.fit_diff,
+            "freq": e.freq,
+            "median_acc": e.median_acc,
+            "source_layer": e.source_layer,
+            "user_status": e.user_status,
+            "user_achievement": e.user_achievement,
+            "user_rating": e.user_rating,
+            "target_gains": [g.model_dump(mode="json") for g in e.target_gains],
+        }
+
+    return {
+        "tool": "get_peer_b50_reference",
+        "account_key": report.account_key,
+        "output_format": output_format,
+        "target_bucket": report.target_bucket,
+        "source_layers_used": list(report.source_layers_used),
+        "peer_group_count": report.peer_group_count,
+        "snapshot_sample_size": report.snapshot_sample_size,
+        "notes": list(report.notes),
+        "b35_entries": [_dump_entry(e) for e in report.b35_entries],
+        "b15_entries": [_dump_entry(e) for e in report.b15_entries],
+        "saved_image_path": str(saved_path) if saved_path is not None else None,
+    }
+
+
+def _build_chart_fit_structured(
+    report: ChartFitReport,
+    *,
+    account_key: str,
+    alternatives: Sequence[CanonicalChart] = (),
+    output_format: OutputFormat,
+    saved_path: Path | None = None,
+) -> dict[str, Any]:
+    chart = report.chart
+    return {
+        "tool": "explain_chart_fit",
+        "account_key": account_key,
+        "output_format": output_format,
+        "chart_uid": chart.chart_uid,
+        "title": chart.title,
+        "chart_type": chart.chart_type,
+        "level_index": chart.level_index,
+        "pool": report.pool,
+        "ds": report.ds,
+        "fit_diff": report.fit_diff,
+        "personal_diff": report.personal_diff,
+        "inflate_bonus": report.inflate_bonus,
+        "personal_bias": report.personal_bias,
+        "personal_dividend": report.personal_dividend,
+        "current_achievement": report.current_achievement,
+        "current_rating": report.current_rating,
+        "in_b50": report.in_b50,
+        "floor_rating": report.floor_rating,
+        "verdict": report.verdict,
+        "tags": list(chart.tags),
+        "dimension_impacts": dict(report.dimension_impacts),
+        "tag_impacts": dict(report.tag_impacts),
+        "target_gains": [g.model_dump(mode="json") for g in report.target_gains],
+        "reasons": list(report.reasons),
+        "alternatives": [c.chart_uid for c in alternatives[:5]],
+        "saved_image_path": str(saved_path) if saved_path is not None else None,
+    }
 
 
 def _format_peer_b50_markdown(report: PeerB50Report) -> str:
@@ -332,6 +698,68 @@ class RecommenderService:
             peer_snapshots_dir=self.settings.peer_snapshots_dir,
         )
         self.tier_engine = TierRecommenderEngine(talent_engine=self.talent_engine)
+        self.cover_cache = CoverCache(
+            self.settings.data_dir,
+            store=self.store,
+            router=self.router,
+            custom_base_urls=self.settings.cover_base_urls,
+        )
+        self.font_manager = FontManager(
+            self.settings.data_dir,
+            radar_font_path=self.settings.radar_font_path,
+            card_font_dir=self.settings.card_font_dir,
+            auto_download_fonts=self.settings.auto_download_fonts,
+            router=self.router,
+        )
+        self.rasterizer = SvgRasterizer()
+
+    def _resolve_output_format(
+        self,
+        output_format: OutputFormat | None,
+        *,
+        render_chart: bool | None = None,
+    ) -> OutputFormat:
+        if output_format is not None:
+            cleaned = output_format.strip().lower()
+            if cleaned not in ("image", "text", "both"):
+                raise ValueError(
+                    f"Unsupported output_format {output_format!r}. Use 'image', 'text', or 'both'."
+                )
+            return cleaned  # type: ignore[return-value]
+        if render_chart is False:
+            return "text"
+        return self.settings.default_output_format
+
+    def _resolve_save_dir(self, save_to_file: bool) -> Path | None:
+        if not save_to_file:
+            return None
+        return self.settings.output_dir or (self.settings.data_dir / "renders")
+
+    async def _render_poster(
+        self,
+        svg_string: str,
+        width: int,
+        height: int,
+        *,
+        filename_stem: str,
+        save_to_file: bool,
+    ) -> RenderResult:
+        font_files = await self.font_manager.ensure_fonts()
+        return await self.rasterizer.render(
+            svg_string,
+            width=width,
+            height=height,
+            font_files=font_files,
+            image_format=self.settings.image_format,
+            save_to_dir=self._resolve_save_dir(save_to_file),
+            filename_stem=filename_stem,
+        )
+
+    async def _prefetch_cover_uris(self, charts: Sequence[CanonicalChart]) -> dict[str, str]:
+        if not charts:
+            return {}
+        paths_by_uid = await self.cover_cache.prefetch_covers(charts)
+        return await asyncio.to_thread(load_cover_data_uris, paths_by_uid)
 
     def close(self) -> None:
         """Close owned SQLite resources."""
@@ -419,30 +847,64 @@ class RecommenderService:
                 font_path=self.settings.radar_font_path,
             )
 
-        md = _format_talent_tree_markdown(report)
+        md = _format_talent_tree_markdown(report, is_full_records=snapshot.is_full_records)
         return md, report, image_payload
 
     async def get_player_talent_tree_async(
         self,
         *,
         account: str | None = None,
-        render_chart: bool = True,
-    ) -> tuple[str, TalentTreeReport, tuple[bytes, str] | None]:
-        """Compute 7-axis talent tree report and render radar PNG/SVG off the event loop."""
-        _account_key, snapshot, charts = self._require_snapshot_and_charts(account)
+        output_format: OutputFormat | None = None,
+        render_chart: bool | None = None,
+        save_to_file: bool = False,
+    ) -> tuple[str, dict[str, Any], RenderResult | None]:
+        """Compute 7-axis talent tree report, structured payload, and optional visual poster."""
+        resolved_format = self._resolve_output_format(output_format, render_chart=render_chart)
+        account_key, snapshot, charts = self._require_snapshot_and_charts(account)
         profile = self.talent_engine.build_profile(snapshot, charts)
         report = profile.report
 
-        image_payload: tuple[bytes, str] | None = None
-        if render_chart:
-            image_payload = await asyncio.to_thread(
-                render_talent_radar,
+        charts_by_uid = {c.chart_uid: c for c in charts}
+        rep_charts, rep_items = _select_representative_charts(snapshot, charts_by_uid, limit=3)
+
+        render_result: RenderResult | None = None
+        if resolved_format in ("image", "both"):
+            covers = await self._prefetch_cover_uris(rep_charts)
+            svg_string, width, height = build_talent_card_svg(
                 report,
-                font_path=self.settings.radar_font_path,
+                is_full_records=snapshot.is_full_records,
+                representative_charts=rep_items,
+                covers=covers,
+                display_name=snapshot.display_name,
+            )
+            render_result = await self._render_poster(
+                svg_string,
+                width,
+                height,
+                filename_stem=f"talent_{account_key}",
+                save_to_file=save_to_file,
             )
 
-        md = _format_talent_tree_markdown(report)
-        return md, report, image_payload
+        saved_path = render_result.saved_path if render_result is not None else None
+        if resolved_format == "image":
+            text = _format_talent_tree_summary(
+                report,
+                is_full_records=snapshot.is_full_records,
+                saved_path=saved_path,
+            )
+        else:
+            text = _append_saved_path(
+                _format_talent_tree_markdown(report, is_full_records=snapshot.is_full_records),
+                saved_path,
+            )
+        structured = _build_talent_structured(
+            report,
+            snapshot,
+            rep_items,
+            output_format=resolved_format,
+            saved_path=saved_path,
+        )
+        return text, structured, render_result
 
     # ------------------------------------------------------------------
     # Tool 2: Peer B50 Reference
@@ -467,6 +929,61 @@ class RecommenderService:
         )
         md = _format_peer_b50_markdown(report)
         return md, report
+
+    async def get_peer_b50_reference_async(
+        self,
+        *,
+        target_rating_bucket: str | None = None,
+        pool: Literal["all", "b15", "b35"] = "all",
+        top_n: int = 20,
+        account: str | None = None,
+        output_format: OutputFormat | None = None,
+        save_to_file: bool = False,
+    ) -> tuple[str, dict[str, Any], RenderResult | None]:
+        """Generate peer B50 reference, structured payload, and optional dual-grid poster."""
+        resolved_format = self._resolve_output_format(output_format)
+        _account_key, snapshot, charts = self._require_snapshot_and_charts(account)
+        report = self.peer_engine.get_peer_b50_reference(
+            snapshot,
+            charts,
+            target_rating_bucket=target_rating_bucket,
+            pool=pool,
+            top_n=max(1, int(top_n)),
+        )
+
+        render_result: RenderResult | None = None
+        if resolved_format in ("image", "both"):
+            charts_by_uid = {c.chart_uid: c for c in charts}
+            visible_charts = [
+                charts_by_uid[e.chart_uid]
+                for e in (*report.b35_entries, *report.b15_entries)
+                if e.chart_uid in charts_by_uid
+            ]
+            covers = await self._prefetch_cover_uris(visible_charts)
+            svg_string, width, height = build_peer_b50_card_svg(
+                report,
+                snapshot=snapshot,
+                covers=covers,
+            )
+            render_result = await self._render_poster(
+                svg_string,
+                width,
+                height,
+                filename_stem=f"peer_b50_{report.target_bucket}",
+                save_to_file=save_to_file,
+            )
+
+        saved_path = render_result.saved_path if render_result is not None else None
+        if resolved_format == "image":
+            text = _format_peer_b50_summary(report, saved_path=saved_path)
+        else:
+            text = _append_saved_path(_format_peer_b50_markdown(report), saved_path)
+        structured = _build_peer_b50_structured(
+            report,
+            output_format=resolved_format,
+            saved_path=saved_path,
+        )
+        return text, structured, render_result
 
     # ------------------------------------------------------------------
     # Tool 3: Per-0.1-ds Tiered Recommender
@@ -517,6 +1034,94 @@ class RecommenderService:
         md = format_tier_report_markdown(report)
         return md, report
 
+    async def recommend_by_ds_tiers_async(
+        self,
+        *,
+        strategy: Literal["auto", "custom"] = "auto",
+        target_rating: int | None = None,
+        aggression: AggressionLevel = "balanced",
+        ds_min: float | None = None,
+        ds_max: float | None = None,
+        pool: PoolType = "auto",
+        focus: Literal["all", "patch", "anti_weakness", "stretch"] = "all",
+        per_tier_limit: int = 5,
+        recall_size: int = 15,
+        min_gain: int = 1,
+        include_tags: Sequence[str] | None = None,
+        exclude_tags: Sequence[str] | None = None,
+        account: str | None = None,
+        output_format: OutputFormat | None = None,
+        max_tiers: int = 5,
+        save_to_file: bool = False,
+    ) -> tuple[str, dict[str, Any], RenderResult | None]:
+        """Run tiered recommender, returning text/summary, structured payload, and optional poster."""
+        resolved_format = self._resolve_output_format(output_format)
+        bounded_max_tiers = max(1, int(max_tiers))
+        account_key, snapshot, charts = self._require_snapshot_and_charts(account)
+        profile = self.talent_engine.build_profile(snapshot, charts)
+        prefs = self.store.get_user_prefs(account_key)
+        peer_freq_map = self.peer_engine.get_peer_freq_map(snapshot.total_rating, charts)
+
+        report = self.tier_engine.recommend(
+            snapshot,
+            charts,
+            profile=profile,
+            prefs=prefs,
+            peer_freq_map=peer_freq_map or None,
+            strategy=strategy,
+            target_rating=target_rating,
+            aggression=aggression,
+            ds_min=ds_min,
+            ds_max=ds_max,
+            pool=pool,
+            focus=focus,
+            recall_size=max(1, int(recall_size)),
+            per_tier_limit=max(1, int(per_tier_limit)),
+            min_gain=max(0, int(min_gain)),
+            include_tags=include_tags,
+            exclude_tags=exclude_tags,
+        )
+
+        render_result: RenderResult | None = None
+        if resolved_format in ("image", "both"):
+            charts_by_uid = {c.chart_uid: c for c in charts}
+            visible_charts = [
+                charts_by_uid[rec.chart_uid]
+                for tier in report.tiers[:bounded_max_tiers]
+                for rec in tier.recommendations
+                if rec.chart_uid in charts_by_uid
+            ]
+            covers = await self._prefetch_cover_uris(visible_charts)
+            svg_string, width, height = build_tier_card_svg(
+                report,
+                covers=covers,
+                max_tiers=bounded_max_tiers,
+                display_name=snapshot.display_name,
+            )
+            render_result = await self._render_poster(
+                svg_string,
+                width,
+                height,
+                filename_stem=f"tiers_{account_key}",
+                save_to_file=save_to_file,
+            )
+
+        saved_path = render_result.saved_path if render_result is not None else None
+        if resolved_format == "image":
+            text = _format_tier_summary(
+                report,
+                max_tiers=bounded_max_tiers,
+                saved_path=saved_path,
+            )
+        else:
+            text = _append_saved_path(format_tier_report_markdown(report), saved_path)
+        structured = _build_tier_structured(
+            report,
+            output_format=resolved_format,
+            saved_path=saved_path,
+        )
+        return text, structured, render_result
+
     # ------------------------------------------------------------------
     # Tool 4: Single-Chart Deep Fit Explanation
     # ------------------------------------------------------------------
@@ -553,6 +1158,71 @@ class RecommenderService:
         report = self.talent_engine.explain_chart_fit(selected, snapshot, profile)
         md = _format_chart_fit_markdown(report, alternatives=alternatives)
         return md, report
+
+    async def explain_chart_fit_async(
+        self,
+        song_query: str,
+        *,
+        difficulty: str | int | None = None,
+        account: str | None = None,
+        output_format: OutputFormat | None = None,
+        save_to_file: bool = False,
+    ) -> tuple[str, dict[str, Any], RenderResult | None]:
+        """Produce single-chart deep fit diagnostics, structured payload, and optional share card."""
+        resolved_format = self._resolve_output_format(output_format)
+        _account_key, snapshot, charts = self._require_snapshot_and_charts(account)
+        level_index = parse_difficulty(difficulty)
+        matches = self.store.search_charts(song_query, level_index=level_index, limit=10)
+        if not matches and level_index is not None:
+            other_matches = self.store.search_charts(song_query, level_index=None, limit=5)
+            if other_matches:
+                avail = ", ".join(
+                    f"{DIFFICULTY_NAMES.get(c.level_index, c.level_index)} ({c.chart_type.upper()})"
+                    for c in other_matches
+                )
+                raise ValueError(
+                    f"找到曲目 `{other_matches[0].title}`，但没有指定难度 `{difficulty}`。可选难度：{avail}"
+                )
+        if not matches:
+            raise ValueError(f"未在本地曲库中找到匹配 `{song_query}` 的谱面。")
+
+        selected = matches[0]
+        alternatives = matches[1:]
+        profile = self.talent_engine.build_profile(snapshot, charts)
+        report = self.talent_engine.explain_chart_fit(selected, snapshot, profile)
+
+        render_result: RenderResult | None = None
+        if resolved_format in ("image", "both"):
+            covers = await self._prefetch_cover_uris([selected])
+            svg_string, width, height = build_chart_fit_card_svg(
+                report,
+                snapshot=snapshot,
+                cover_href=covers.get(selected.chart_uid),
+            )
+            render_result = await self._render_poster(
+                svg_string,
+                width,
+                height,
+                filename_stem=f"chart_fit_{selected.chart_uid}",
+                save_to_file=save_to_file,
+            )
+
+        saved_path = render_result.saved_path if render_result is not None else None
+        if resolved_format == "image":
+            text = _format_chart_fit_summary(report, saved_path=saved_path)
+        else:
+            text = _append_saved_path(
+                _format_chart_fit_markdown(report, alternatives=alternatives),
+                saved_path,
+            )
+        structured = _build_chart_fit_structured(
+            report,
+            account_key=_account_key,
+            alternatives=alternatives,
+            output_format=resolved_format,
+            saved_path=saved_path,
+        )
+        return text, structured, render_result
 
     # ------------------------------------------------------------------
     # Tool 5: Sync Player Data (+ Catalog Cache Refresh)
@@ -1002,6 +1672,7 @@ def _normalize_str_list(items: Sequence[str] | None) -> list[str]:
 
 
 __all__ = [
+    "OutputFormat",
     "RecommenderService",
     "parse_difficulty",
 ]
