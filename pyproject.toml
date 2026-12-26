@@ -11,11 +11,14 @@ dependencies = [
     "pydantic>=2.7.0",
     "pydantic-settings>=2.3.0",
     "pillow>=10.0.0",
+    "resvg-py>=0.6.0",
+    "certifi>=2024.0.0",
 ]
 
 [project.optional-dependencies]
 qr = [
     "maimai-py>=1.7.0",
+    "opencv-python-headless>=4.9.0",
 ]
 
 [project.scripts]

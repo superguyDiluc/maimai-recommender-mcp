@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 from functools import lru_cache
 from pathlib import Path
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field, ValidationInfo, field_validator
-from pydantic_settings import BaseSettings, SettingsConfigDict
+from pydantic_settings import BaseSettings, NoDecode, SettingsConfigDict
 
 DEFAULT_DIVING_FISH_BASE_URL = "https://www.diving-fish.com/api/maimaidxprober"
 DEFAULT_LXNS_BASE_URL = "https://maimai.lxns.net/api/v0/maimai"
@@ -45,6 +46,15 @@ class Settings(BaseSettings):
 
     network_mode: Literal["auto", "direct", "proxy_all"] = "auto"
     overseas_proxy: str | None = None
+    arcade_proxy: str | None = None
+    custom_ca_bundle: str | None = None
+
+    default_output_format: Literal["image", "text", "both"] = "both"
+    output_dir: Path | None = None
+    image_format: Literal["auto", "png", "webp"] = "auto"
+    cover_base_urls: Annotated[list[str] | None, NoDecode] = None
+    card_font_dir: Path | None = None
+    auto_download_fonts: bool = True
 
     diving_fish_base_url: str = DEFAULT_DIVING_FISH_BASE_URL
     lxns_base_url: str = DEFAULT_LXNS_BASE_URL
@@ -69,6 +79,8 @@ class Settings(BaseSettings):
         "lxns_api_token",
         "radar_font_path",
         "overseas_proxy",
+        "arcade_proxy",
+        "custom_ca_bundle",
         "mcp_auth_token",
         mode="before",
     )
@@ -85,13 +97,61 @@ class Settings(BaseSettings):
             return None
         return value
 
-    @field_validator("default_provider", "lxns_token_type", "network_mode", mode="before")
+    @field_validator("auto_download_fonts", mode="before")
+    @classmethod
+    def _empty_bool_to_default(cls, value: object, info: ValidationInfo) -> object:
+        if value is None or (isinstance(value, str) and not value.strip()):
+            return cls.model_fields[info.field_name or ""].default
+        return value
+
+    @field_validator(
+        "default_provider",
+        "lxns_token_type",
+        "network_mode",
+        "default_output_format",
+        "image_format",
+        mode="before",
+    )
     @classmethod
     def _normalize_enum_or_default(cls, value: object, info: ValidationInfo) -> object:
         field_name = info.field_name or ""
         if value is None or (isinstance(value, str) and not value.strip()):
             return cls.model_fields[field_name].default
         return value.strip().lower() if isinstance(value, str) else value
+
+    @field_validator("output_dir", "card_font_dir", mode="before")
+    @classmethod
+    def _parse_optional_path(cls, value: object) -> Path | None:
+        if value is None:
+            return None
+        if isinstance(value, Path):
+            return value.expanduser()
+        text = str(value).strip()
+        return Path(text).expanduser() if text else None
+
+    @field_validator("cover_base_urls", mode="before")
+    @classmethod
+    def _parse_csv_urls(cls, value: object) -> list[str] | None:
+        if value is None:
+            return None
+        if isinstance(value, str):
+            text = value.strip()
+            if not text:
+                return None
+            if text.startswith("["):
+                try:
+                    parsed = json.loads(text)
+                except ValueError:
+                    parsed = text.split(",")
+                items = parsed if isinstance(parsed, list) else [text]
+            else:
+                items = text.split(",")
+        elif isinstance(value, (list, tuple, set)):
+            items = list(value)
+        else:
+            items = [value]
+        cleaned = [str(item).strip().rstrip("/") for item in items if str(item).strip()]
+        return cleaned or None
 
     @field_validator(
         "diving_fish_base_url",
