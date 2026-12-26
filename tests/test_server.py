@@ -1278,9 +1278,38 @@ def test_sanitize_error_message_and_extended_domain_errors() -> None:
     assert "ok=1" in sanitized
     assert "SGWCMAID***" in sanitized
 
+    # Regression tests for quoted dict/JSON headers, raw Authorization, token-only URLs, and @ in password.
+    dict_hdr = (
+        "headers={'Import-Token': 'imp_secret_123', 'X-User-Token': 'usr_secret_456', "
+        "'Authorization': 'dev_secret_789'}"
+    )
+    sanitized_dict = _sanitize_error_message(dict_hdr)
+    for leaked in ("imp_secret_123", "usr_secret_456", "dev_secret_789"):
+        assert leaked not in sanitized_dict
+
+    json_hdr = '{"Import-Token": "json_imp_1", "Authorization": "Bearer json_dev_2"}'
+    sanitized_json = _sanitize_error_message(json_hdr)
+    assert "json_imp_1" not in sanitized_json
+    assert "json_dev_2" not in sanitized_json
+    assert sanitized_json.endswith('"}')
+
+    url_cases = _sanitize_error_message(
+        "p1=http://tokonly_secret@127.0.0.1:7890 "
+        "p2=http://user:p@ss@127.0.0.1:7890 "
+        "ok=https://example.com/u?email=a@b.com"
+    )
+    assert "tokonly_secret" not in url_cases
+    assert "p@ss" not in url_cases
+    assert "p1=http://***@127.0.0.1:7890" in url_cases
+    assert "p2=http://***@127.0.0.1:7890" in url_cases
+    assert "email=a@b.com" in url_cases
+
+    wrapped_ssl_conn = httpx.ConnectError("[SSL: WRONG_VERSION_NUMBER] wrong version number")
+    wrapped_ssl_conn.__cause__ = ssl.SSLError("WRONG_VERSION_NUMBER")
     for exc, expected in (
         (sqlite3.OperationalError("database is locked"), "OperationalError"),
         (ssl.SSLError("SSL: WRONG_VERSION_NUMBER"), "CUSTOM_CA_BUNDLE"),
+        (wrapped_ssl_conn, "CUSTOM_CA_BUNDLE"),
         (KeyError("missing_field"), "missing_field"),
         (ArcadeQrError("http://u:pw@127.0.0.1:7890 failed"), "ARCADE_PROXY"),
     ):

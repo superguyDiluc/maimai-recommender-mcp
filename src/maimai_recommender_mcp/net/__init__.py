@@ -9,6 +9,7 @@ from maimai_recommender_mcp.net.router import (
     SmartHttpRouter,
     build_ssl_context,
     resolve_overseas_proxy,
+    sanitize_error_message,
 )
 
 __all__ = [
@@ -20,4 +21,5 @@ __all__ = [
     "SmartHttpRouter",
     "build_ssl_context",
     "resolve_overseas_proxy",
+    "sanitize_error_message",
 ]

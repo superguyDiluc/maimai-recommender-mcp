@@ -889,3 +889,40 @@ async def test_cached_domestic_fallback_clears_entry_when_proxy_fails() -> None:
         assert r3.json() == {"via": "direct_recovered"}
         assert direct_calls == 2
         assert proxy_calls == 2
+
+
+async def test_failed_domestic_proxy_fallback_does_not_poison_host_cache() -> None:
+    direct_calls = 0
+    proxy_calls = 0
+
+    def direct_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal direct_calls
+        direct_calls += 1
+        if direct_calls == 1:
+            raise httpx.ConnectError("transient direct failure", request=request)
+        return httpx.Response(200, json={"via": "direct_ok"})
+
+    def proxy_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal proxy_calls
+        proxy_calls += 1
+        raise httpx.ProxyError("proxy dead", request=request)
+
+    async with _mock_client(direct_handler) as d_client, _mock_client(proxy_handler) as p_client:
+        router = SmartHttpRouter(
+            network_mode="auto",
+            overseas_proxy="http://127.0.0.1:7890",
+            direct_client=d_client,
+            overseas_client=p_client,
+            domestic_fallback_ttl_sec=300.0,
+            backoff_base_sec=0.0,
+        )
+        # Call 1: direct fails transiently, proxy fallback also fails -> must NOT cache host!
+        with pytest.raises(httpx.ProxyError):
+            await router.request("GET", f"{DF_BASE_URL}/music_data", route="domestic", retries=0)
+        assert router._domestic_proxy_fallback_until == {}
+
+        # Call 2: tries direct first again and succeeds without hitting the dead proxy.
+        r2 = await router.request("GET", f"{DF_BASE_URL}/music_data", route="domestic", retries=0)
+        assert r2.json() == {"via": "direct_ok"}
+        assert direct_calls == 2
+        assert proxy_calls == 1

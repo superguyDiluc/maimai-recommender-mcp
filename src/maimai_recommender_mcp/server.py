@@ -12,7 +12,6 @@ import hmac
 import ipaddress
 import json
 import logging
-import re
 import sqlite3
 import ssl
 from collections.abc import AsyncIterator, Callable
@@ -34,7 +33,7 @@ from maimai_recommender_mcp.adapters.dxrating import DXRatingError
 from maimai_recommender_mcp.adapters.lxns import LxnsError
 from maimai_recommender_mcp.config import Settings, get_settings
 from maimai_recommender_mcp.data.rating import MAX_DS, MAX_TARGET_RATING
-from maimai_recommender_mcp.net.router import SmartHttpRouter
+from maimai_recommender_mcp.net.router import SmartHttpRouter, sanitize_error_message
 from maimai_recommender_mcp.service import RecommenderService
 
 logger = logging.getLogger(__name__)
@@ -91,29 +90,21 @@ _DOMAIN_ERRORS = (
     OSError,
 )
 
-_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
-_BEARER_RE = re.compile(r"(?i)(bearer\s+)[^\s\"',;]+")
-_HEADER_SECRET_RE = re.compile(
-    r"(?i)((?:import-token|x-user-token|authorization|api[-_]?token|auth[-_]?token)\s*[:=]\s*[\"']?)[^\s\"',;]+"
-)
-_QUERY_SECRET_RE = re.compile(
-    r"(?i)([?&](?:token|key|api_key|access_token|secret|password|auth)=)[^&\s\"']+"
-)
-_LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{32,}\b")
-_SGWCMAID_SECRET_RE = re.compile(r"\bSGWCMAID[A-Za-z0-9]{12,}\b")
-
-
 def _sanitize_error_message(msg: str) -> str:
     """Redact credentials, tokens, proxy passwords, and long secret strings from error text."""
-    if not msg:
-        return ""
-    cleaned = _URL_CRED_RE.sub(r"\1***@", msg)
-    cleaned = _BEARER_RE.sub(r"\1***", cleaned)
-    cleaned = _HEADER_SECRET_RE.sub(r"\1***", cleaned)
-    cleaned = _QUERY_SECRET_RE.sub(r"\1***", cleaned)
-    cleaned = _SGWCMAID_SECRET_RE.sub("SGWCMAID***", cleaned)
-    cleaned = _LONG_HEX_RE.sub("***", cleaned)
-    return cleaned
+    return sanitize_error_message(msg)
+
+
+def _has_ssl_cause(exc: BaseException) -> bool:
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(cur, ssl.SSLError):
+            return True
+        cur = cur.__cause__ or cur.__context__
+    msg = str(exc).lower()
+    return "ssl:" in msg or "wrong_version_number" in msg or "certificate verify failed" in msg
 
 
 def _to_tool_error(exc: Exception) -> ToolError:
@@ -151,7 +142,9 @@ def _to_tool_error(exc: Exception) -> ToolError:
         return ToolError(
             f"外部接口请求超时：{detail}。请检查网络状况后稍后重试。"
         )
-    if isinstance(exc, ssl.SSLError):
+    if isinstance(exc, ssl.SSLError) or (
+        isinstance(exc, httpx.ConnectError) and _has_ssl_cause(exc)
+    ):
         return ToolError(
             f"SSL/TLS 证书或握手失败：{detail}。"
             "请检查系统证书或配置 `CUSTOM_CA_BUNDLE` / `SSL_CERT_FILE` / `OVERSEAS_PROXY`。"

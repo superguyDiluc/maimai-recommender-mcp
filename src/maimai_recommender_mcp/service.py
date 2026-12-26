@@ -255,6 +255,7 @@ class RecommenderService:
             self.router = SmartHttpRouter(
                 network_mode=self.settings.network_mode,
                 overseas_proxy=self.settings.overseas_proxy,
+                custom_ca_bundle=self.settings.custom_ca_bundle,
                 domestic_domains=(
                     self.settings.diving_fish_base_url,
                     self.settings.lxns_base_url,

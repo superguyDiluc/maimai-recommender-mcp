@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
+import re
 import ssl
 import time
 from collections.abc import Mapping, Sequence
@@ -124,14 +125,38 @@ def _extract_host(url_or_host: str) -> str | None:
     return host.lower() if host else None
 
 
+_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^\s/?#]+@")
+_BEARER_RE = re.compile(r"(?i)(bearer\s+)[^\s\"',;}]+")
+_HEADER_SECRET_RE = re.compile(
+    r"(?i)((?:import-token|x-user-token|authorization|api[-_]?token|auth[-_]?token)[\"']?\s*[:=]\s*[\"']?(?:bearer\s+)?)[^\s\"',;}]+"
+)
+_QUERY_SECRET_RE = re.compile(
+    r"(?i)([?&](?:token|key|api_key|access_token|secret|password|auth)=)[^&\s\"']+"
+)
+_LONG_HEX_RE = re.compile(r"\b[0-9a-fA-F]{32,}\b")
+_SGWCMAID_SECRET_RE = re.compile(r"\bSGWCMAID[A-Za-z0-9]{12,}\b")
+
+
+def sanitize_error_message(msg: str) -> str:
+    """Redact proxy credentials, auth headers, tokens, and SGWCMAID codes from text."""
+    if not msg:
+        return ""
+    cleaned = _URL_CRED_RE.sub(r"\1***@", msg)
+    cleaned = _HEADER_SECRET_RE.sub(r"\1***", cleaned)
+    cleaned = _BEARER_RE.sub(r"\1***", cleaned)
+    cleaned = _QUERY_SECRET_RE.sub(r"\1***", cleaned)
+    cleaned = _SGWCMAID_SECRET_RE.sub("SGWCMAID***", cleaned)
+    cleaned = _LONG_HEX_RE.sub("***", cleaned)
+    return cleaned
+
+
 def _redact_proxy_url(proxy_url: str | None) -> str:
     if not proxy_url:
         return "<none>"
     parts = urlsplit(proxy_url)
-    if parts.username is not None or parts.password is not None:
-        host = parts.hostname or ""
-        netloc = f"***@{host}:{parts.port}" if parts.port is not None else f"***@{host}"
-        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+    if "@" in parts.netloc:
+        hostport = parts.netloc.rsplit("@", 1)[1]
+        return urlunsplit((parts.scheme, f"***@{hostport}", parts.path, parts.query, parts.fragment))
     return proxy_url
 
 
@@ -422,23 +447,22 @@ class SmartHttpRouter:
             )
         except FALLBACK_EXCEPTIONS as exc:
             if allow_proxy_fallback:
-                self._record_domestic_fallback(host)
                 logger.warning(
-                    "Domestic direct request failed for %s (%s); falling back to proxy %s once "
-                    "(cached for %.0fs).",
+                    "Domestic direct request failed for %s (%s); falling back to proxy %s once.",
                     url,
                     type(exc).__name__,
                     _redact_proxy_url(self.resolved_proxy),
-                    self.domestic_fallback_ttl_sec,
                 )
                 overseas_client = self._get_overseas_client()
-                return await overseas_client.request(
+                response = await overseas_client.request(
                     method,
                     url,
                     headers=headers,
                     json=json,
                     params=params,
                 )
+                self._record_domestic_fallback(host)
+                return response
             if allow_direct_fallback:
                 logger.warning(
                     "Overseas proxy %s failed for %s (%s); falling back to direct connection once.",
@@ -492,4 +516,5 @@ __all__ = [
     "SmartHttpRouter",
     "build_ssl_context",
     "resolve_overseas_proxy",
+    "sanitize_error_message",
 ]

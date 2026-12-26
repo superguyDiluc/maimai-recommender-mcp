@@ -1523,3 +1523,105 @@ def test_pyproject_qr_extra_and_resvg_py_installed() -> None:
 
     resvg_py = importlib.import_module("resvg_py")
     assert resvg_py is not None
+
+
+async def test_arcade_qr_block_keywords_single_use_retry_and_redaction(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    from maimai_recommender_mcp.adapters.arcade_qr import _is_network_or_block_error
+    from maimai_recommender_mcp.config import Settings
+    from maimai_recommender_mcp.service import RecommenderService
+
+    # 1. Words containing "ip" as a substring must NOT trigger block detection.
+    for msg in (
+        "invalid script error",
+        "zip file corrupted",
+        "skip missing field",
+        "multiple items found",
+        "description missing",
+    ):
+        assert _is_network_or_block_error(RuntimeError(msg)) is False
+    for msg in ("cloud IP blocked", "empty response", "ArcadeError: bad"):
+        assert _is_network_or_block_error(RuntimeError(msg)) is True
+
+    # 2. Single-use QR code must NOT call identifiers(code) a second time when scores() retries via fallback_proxy.
+    id_calls: list[str | None] = []
+    score_calls: list[str | None] = []
+
+    class FakeIdentifier:
+        def __init__(self, credentials: bytes) -> None:
+            self.credentials = credentials
+
+    class SpyArcadeProvider:
+        def __init__(self, http_proxy: str | None = None) -> None:
+            self.http_proxy = http_proxy
+
+    class SingleUseClient:
+        async def identifiers(self, code: str, *, provider: SpyArcadeProvider) -> FakeIdentifier:
+            id_calls.append(provider.http_proxy)
+            return FakeIdentifier(credentials=b"single-use-cred")
+
+        async def scores(self, identifier: FakeIdentifier, *, provider: SpyArcadeProvider) -> Any:
+            score_calls.append(provider.http_proxy)
+            assert identifier.credentials == b"single-use-cred"
+            if len(score_calls) == 1:
+                raise httpx.ConnectError("direct blocked")
+            return types.SimpleNamespace(scores=[])
+
+    fake_maimai = types.ModuleType("maimai_py")
+    fake_maimai.MaimaiClient = SingleUseClient  # type: ignore[attr-defined]
+    fake_maimai.PlayerIdentifier = FakeIdentifier  # type: ignore[attr-defined]
+    fake_providers = types.ModuleType("maimai_py.providers")
+    fake_providers.ArcadeProvider = SpyArcadeProvider  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "maimai_py", fake_maimai)
+    monkeypatch.setitem(sys.modules, "maimai_py.providers", fake_providers)
+
+    with SQLiteStore(tmp_path / "single_use.db") as store:
+        adapter = ArcadeQrAdapter(
+            store=store,
+            fallback_proxy="http://tokonly_secret@127.0.0.1:7890",
+        )
+        await adapter.fetch_player_snapshot(account="me", qr_payload="SGWCMAIDSINGLEUSE12345")
+        assert id_calls == [None]
+        assert score_calls == [None, "http://tokonly_secret@127.0.0.1:7890"]
+
+    # 3. Direct adapter errors redact token-only proxy URLs, headers, and SGWCMAID codes.
+    class SecretFailClient:
+        async def identifiers(self, code: str, *, provider: SpyArcadeProvider) -> FakeIdentifier:
+            raise RuntimeError(
+                "http://tokonly_secret@127.0.0.1:7890 "
+                "Authorization: Bearer bearer_sec "
+                "SGWCMAID2401011234567890ABCDEF"
+            )
+
+    fake_maimai.MaimaiClient = SecretFailClient  # type: ignore[attr-defined]
+    with SQLiteStore(tmp_path / "redact.db") as store:
+        adapter = ArcadeQrAdapter(store=store, http_proxy="http://tokonly_secret@127.0.0.1:7890")
+        with pytest.raises(ArcadeQrError) as exc_info:
+            await adapter.fetch_player_snapshot(account="me", qr_payload="SGWCMAID2401011234567890ABCDEF")
+        err_text = str(exc_info.value)
+        assert "tokonly_secret" not in err_text
+        assert "bearer_sec" not in err_text
+        assert "2401011234567890ABCDEF" not in err_text
+        assert "***@127.0.0.1:7890" in err_text
+        assert "SGWCMAID***" in err_text
+
+    # 4. RecommenderService forwards custom_ca_bundle even when http_client is injected.
+    ca_file = tmp_path / "custom.pem"
+    ca_file.write_text("dummy", encoding="utf-8")
+    settings = Settings(_env_file=None, data_dir=tmp_path / "svc_ca", custom_ca_bundle=str(ca_file))
+    called_bundles: list[str | None] = []
+    import ssl
+
+    def spy_build_ssl(custom_ca_bundle: str | None = None, *, environ: Any = None) -> ssl.SSLContext:
+        called_bundles.append(custom_ca_bundle)
+        return ssl.create_default_context(ssl.Purpose.SERVER_AUTH)
+
+    monkeypatch.setattr("maimai_recommender_mcp.net.router.build_ssl_context", spy_build_ssl)
+    async with httpx.AsyncClient() as injected:
+        svc = RecommenderService(settings=settings, http_client=injected)
+        try:
+            assert called_bundles == [str(ca_file)]
+        finally:
+            await svc.aclose()

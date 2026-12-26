@@ -26,13 +26,13 @@ from collections.abc import Awaitable, Callable
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, TypeVar
-from urllib.parse import urlsplit, urlunsplit
 
 import httpx
 
 from maimai_recommender_mcp.adapters.base import ScoreAdapter
 from maimai_recommender_mcp.data.rating import B15_SIZE, B35_SIZE, calc_chart_rating
 from maimai_recommender_mcp.data.store import SQLiteStore
+from maimai_recommender_mcp.net.router import _redact_proxy_url, sanitize_error_message
 from maimai_recommender_mcp.schema import (
     CanonicalChart,
     CanonicalScore,
@@ -95,7 +95,6 @@ class ArcadeDependencyError(ArcadeQrError):
     """Raised when optional `maimai-py` or QR decoding libraries are unavailable."""
 
 
-_URL_CRED_RE = re.compile(r"([a-zA-Z][a-zA-Z0-9+.-]*://)[^/\s:@]+:[^/\s@]+@")
 _BLOCK_HINT_KEYWORDS = (
     "empty",
     "expecting value",
@@ -107,26 +106,22 @@ _BLOCK_HINT_KEYWORDS = (
     "arcadeerror",
     "title server",
     "blocked",
-    "ip",
+    "cloud ip",
+    "ip block",
+    "ip blocked",
+    "ip restricted",
+    "ip ban",
+    "ip被封",
+    "ip封禁",
+    "ip 拦截",
     "空响应",
     "封禁",
     "拦截",
 )
 
 
-def _redact_proxy_url(proxy_url: str | None) -> str:
-    if not proxy_url:
-        return "<none>"
-    parts = urlsplit(proxy_url)
-    if parts.username is not None or parts.password is not None:
-        host = parts.hostname or ""
-        netloc = f"***@{host}:{parts.port}" if parts.port is not None else f"***@{host}"
-        return urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
-    return proxy_url
-
-
 def _redact_credentials_text(text: str) -> str:
-    return _URL_CRED_RE.sub(r"\1***@", text)
+    return sanitize_error_message(text)
 
 
 def _is_network_or_block_error(exc: BaseException) -> bool:
@@ -663,6 +658,8 @@ class ArcadeQrAdapter(ScoreAdapter):
             proxy_attempts = [None]
 
         raw_scores_obj: Any = None
+        acquired_identifier: Any = None
+        acquired_creds: bytes | None = saved_creds
         for idx, proxy_url in enumerate(proxy_attempts):
             provider = _build_arcade_provider(arcade_provider_cls, proxy_url)
             client, injected_http = await _build_maimai_client(
@@ -672,15 +669,23 @@ class ArcadeQrAdapter(ScoreAdapter):
             )
 
             async def _fetch(active_client: Any, _provider: Any = provider) -> Any:
-                if not using_saved_credentials:
+                nonlocal acquired_identifier, acquired_creds
+                if acquired_identifier is not None:
+                    identifier = acquired_identifier
+                elif acquired_creds is not None:
+                    if player_identifier_cls is None:
+                        raise ArcadeDependencyError(
+                            "Installed 'maimai_py' module lacks PlayerIdentifier."
+                        )
+                    identifier = player_identifier_cls(credentials=acquired_creds)
+                else:
                     assert code is not None
                     identifier = await active_client.identifiers(code, provider=_provider)
+                    acquired_identifier = identifier
                     creds = getattr(identifier, "credentials", None)
                     if creds:
+                        acquired_creds = creds
                         self.save_credentials(account_key, creds)
-                else:
-                    assert saved_creds is not None
-                    identifier = player_identifier_cls(credentials=saved_creds)
                 return await active_client.scores(identifier, provider=_provider)
 
             try:
